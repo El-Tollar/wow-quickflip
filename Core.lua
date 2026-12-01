@@ -27,7 +27,7 @@ local ARMED = 900                   -- seconds a clicked BUY step keeps counting
 
 local DEFAULTS = {
   maxPrice = 20,      -- silver: only goods at or under this price each
-  minListed = 2000,   -- only goods with at least this many units listed
+  minListed = 1000,   -- only goods with at least this many units listed
   windowHours = 8,    -- the "recent" range looks back this far
   greenPct = 30,      -- green at or under this point of the range
   yellowPct = 60,     -- yellow up to this point, red above
@@ -39,7 +39,7 @@ local DEFAULTS = {
   macroHours = 24,    -- the wider view used to decide when to hold back
   trendDropPct = 8,   -- hold a good whose last 2h sit this % under its macro middle
   marketDropPct = 5,  -- hold everything when the typical good is this % under its macro middle
-  maxStockPct = 30,   -- hold everything when unsold stock reaches this % of your gold
+  maxStockPct = 90,   -- hold everything when unsold stock reaches this % of your gold
   exitHours = 24,     -- stock older than this is reposted at the market (never under break-even)
   scanGoodsOnly = 1,  -- 1 = scan only the categories that hold stackable goods (faster scans)
   reqGap = 2,         -- seconds between two automatic checks
@@ -61,7 +61,7 @@ local DEFAULTS = {
   yolo = 0,           -- (retired buy type: always 0)
   yoloHours = 8,      -- a WALL lot may be no bigger than what sells in this long (at your share)
   vendor = 1,         -- 1 = show VENDOR steps: goods listed under what a vendor pays for them
-  vendorMin = 1,      -- silver of profit for a VENDOR step to be worth showing
+  vendorMin = 20,     -- silver of profit for a VENDOR step to be worth showing
   wall = 1,           -- 1 = show WALL steps: small lots listed well under where the real volume sits
   wallDepthPct = 10,  -- the wall is the price at which this % of all listed units has been passed
   alert = 1,          -- 1 = sound, chat line and taskbar flash when a new buy step appears
@@ -71,9 +71,9 @@ local DEFAULTS = {
   sessMinAbove = 30,  -- Session: the repost price must have been reached in at least this % of hours watched
   sessHours = 72,     -- Session: how far back it looks
   sessMinSlots = 8,   -- Session: hours of readings a good needs (spread over 12h or more)
-  goldPct = 10,       -- % of your gold one good may hold
+  goldPct = 15,       -- % of your gold one good may hold
   volShare = 25,      -- % of the good's estimated daily volume you may hold
-  minProfit = 2,      -- silver of total profit for a BUY step to be worth showing
+  minProfit = 20,     -- silver of total profit for a BUY step to be worth showing
   mode = 1,           -- how long posts stay up: 1 = Playing (2h), 2 = Sleeping (8h), 3 = Leaving (24h)
   cut = 5,            -- auction house cut in % (15 on the cross-faction house)
   passGap = 20,       -- seconds between scan passes
