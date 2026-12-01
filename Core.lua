@@ -26,14 +26,14 @@ local MAX_CANDIDATES = 8            -- green goods checked live each pass
 local ARMED = 900                   -- seconds a clicked BUY step keeps counting purchases as flips
 
 local DEFAULTS = {
-  maxPrice = 20,      -- silver: only goods at or under this price each
+  maxPrice = 100,     -- silver: only goods at or under this price each
   minListed = 1000,   -- only goods with at least this many units listed
   windowHours = 8,    -- the "recent" range looks back this far
   greenPct = 30,      -- green at or under this point of the range
   yellowPct = 60,     -- yellow up to this point, red above
   sellCapPct = 70,    -- the repost price may not be above this point of the range
   markup = 10,        -- % added to what you paid
-  flushHours = 2,     -- the repost price must have been reached within this long...
+  flushHours = 4,     -- the repost price must have been reached within this long...
   minFlushRate = 70,  -- ...in at least this % of the past trips from the buy level
   minEntries = 3,     -- ...over at least this many trips
   macroHours = 24,    -- the wider view used to decide when to hold back
