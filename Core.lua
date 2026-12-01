@@ -2195,6 +2195,33 @@ local function PlayerSpot()
   return WorldPos(map, x, y), map
 end
 
+-- The NPC id of the vendor recorded for a good. Vendors you opened since this version carry
+-- it; older records and shipped ones only have a name and the spot you stood on, so the id is
+-- found from the vendor list: the nearest listed NPC on that map within about 20 yards,
+-- looking first among those the list says sell this good. Remembered once found.
+function ns.NpcIdOf(id, v)
+  if v.npcId then return v.npcId end
+  local D = VendorDB()
+  if not (v.map and v.x and v.y and type(D) == "table" and type(D.NPCs) == "table") then return nil end
+  local best, bestD
+  local function try(npcID)
+    local n = D.NPCs[npcID]
+    if type(n) == "table" and n[3] == v.map and n[4] and n[5] then
+      local d = math.abs(n[4] - v.x) + math.abs(n[5] - v.y)
+      if d < 0.02 and (not bestD or d < bestD) then best, bestD = npcID, d end
+    end
+  end
+  local sellers = type(D.MatVendors) == "table" and D.MatVendors[id]
+  if type(sellers) == "table" then
+    for _, npcID in ipairs(sellers) do try(npcID) end
+  end
+  if not best then
+    for npcID in pairs(D.NPCs) do try(npcID) end
+  end
+  v.npcId = best
+  return best
+end
+
 local function BuildRoute()
   local now = time()
   for id, a in pairs(npcArm) do
@@ -2208,7 +2235,9 @@ local function BuildRoute()
   local side = ns.faction == "Alliance" and "A" or "H"
   local cands, goods = {}, {}
   local function cand(npc, npcId, zone, map, x, y, id)
-    local key = npc or "?"
+    -- by NPC id, not by name: the same vendor can be known under its name in two languages
+    -- (seen on a French client, listed in English), and must still be one stop
+    local key = npcId or npc or "?"
     local c = cands[key]
     if not c then
       if not zone and map and C_Map and C_Map.GetMapInfo then
@@ -2223,7 +2252,7 @@ local function BuildRoute()
   for id, a in pairs(npcArm) do
     goods[#goods + 1] = id
     local v = V and V[id]
-    if v then cand(v.npc, v.npcId, v.zone, v.map, v.x, v.y, id)
+    if v then cand(v.npc, ns.NpcIdOf(id, v), v.zone, v.map, v.x, v.y, id)
     else cand(a.npc, a.npcId, a.zone, a.map, a.x, a.y, id) end
     local vmap = (v and v.map) or a.map
     local sellers = D and D.MatVendors and D.MatVendors[id]
@@ -2531,6 +2560,8 @@ local function LearnVendor(final)
     local pos = map and C_Map.GetPlayerMapPosition(map, "player")
     if pos and pos.GetXY then x, y = pos:GetXY() end
   end
+  local npcGuid = UnitGUID and UnitGUID("npc")
+  local npcHere = npcGuid and tonumber((select(6, strsplit("-", npcGuid))))
   local here = {}
   for i = 1, GetMerchantNumItems() do
     local id = GetMerchantItemID(i)
@@ -2545,7 +2576,7 @@ local function LearnVendor(final)
       if not old or old.seed or old.npc == npc or each <= old.p then
         V[id] = { p = each, stack = stack or 1, limited = (avail and avail >= 0) or nil, npc = npc, zone = zone,
           perBuy = GetMerchantItemMaxStack and GetMerchantItemMaxStack(i) or nil,
-          map = map, x = x, y = y, name = name or ItemName(id), at = time() }
+          map = map, x = x, y = y, name = name or ItemName(id), at = time(), npcId = npcHere }
       end
       here[id] = true
     end

@@ -116,7 +116,7 @@ def main():
             continue                      # (picks from the bundled vendor list are already shipped)
         fields = ['p = %s' % repr(float(v['p'])), 'stack = %d' % (v.get('stack') or 1), 'npc = ' + lua_str(v['npc']),
                   'zone = ' + lua_str(v.get('zone') or '?')]
-        for k in ('map', 'perBuy'):
+        for k in ('map', 'perBuy', 'npcId'):
             if v.get(k):
                 fields.append('%s = %d' % (k, v[k]))
         for k in ('x', 'y'):
