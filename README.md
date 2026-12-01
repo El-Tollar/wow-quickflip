@@ -2,6 +2,7 @@
 
 ### L'addon est conçu pour être utilisé à Orgrimmar, notamment les missions d'achat PNJ se trouvent uniquement à orgrimmar pour ne pas perdre de temps en trajet inter-villes
 
+### ⚠ éviter de se déconnecter sauvagement du jeu, si vous vous déconnectez pas avec le bouton de déconnection et fermez juste le jeu, l'addon perdra des données récentes. faire un /reload avant de fermer le jeu sauvagement va aussi.
 
 # QuickFlip
 
