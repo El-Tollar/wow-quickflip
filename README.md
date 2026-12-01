@@ -1,3 +1,8 @@
+## Le plus simple pour installer est simplement de dire à claude "Installe https://github.com/El-Tollar/wow-quickflip dans mon wow forever local" puis /reload en jeu pour le charger et ouvrir l'hv orgrimmar.
+
+### L'addon est conçu pour être utilisé à Orgrimmar, notamment les missions d'achat PNJ se trouvent uniquement à orgrimmar pour ne pas perdre de temps en trajet inter-villes
+
+
 # QuickFlip
 
 An auction house flipping assistant for World of Warcraft: Forever (interface 16001).
