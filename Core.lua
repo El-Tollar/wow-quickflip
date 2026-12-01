@@ -838,7 +838,8 @@ local function ReadMail(i, now, used, collected)
       for _, pos in pairs(me.pos) do
         if pos.name == item then
           pos.expired = (pos.expired or 0) + 1
-          Ledger("expired", item, 0, 0, nil, pos.target)
+          -- (no ledger line: a good posted in 50 lots wrote 50 of them every time it came back,
+          -- which pushed a day of real entries out of the 2,000 the ledger keeps)
           local r = Rec(item)
           r.expired = r.expired + 1
           return "expired"
@@ -885,10 +886,21 @@ end
 
 -- The last chance to book a sale: the moment its mail is collected (by you, by "Open all", or
 -- by another addon). Whatever the game knows about that mail is read then.
+local lastTake = { t = 0 }
 local function MailCollected(i)
   if not me or type(i) ~= "number" then return end
   Guard("mail collected", function()
+    -- The same mail can be taken from several times in a row (once per attachment, or a retry
+    -- by a mail addon). Only the first call reads it: a second one found its record already
+    -- claimed, took the mail for a new one and counted the purchase again. Same slot, same
+    -- subject, same number of mails = the mail hasn't left yet.
+    local shown, total = GetInboxNumItems()
+    local subj = GetInboxHeaderInfo and select(4, GetInboxHeaderInfo(i))
+    local key = table.concat({ i, tostring(subj), tostring(shown), tostring(total) }, "|")
+    local t = GetTime()
+    if lastTake.k == key and t - lastTake.t < 10 then lastTake.t = t return end
     local what = ReadMail(i, time(), nil, true)
+    if what ~= "wait" then lastTake.k, lastTake.t = key, t end
     if what == "wait" and stats.diag then stats.diag.mailMissed = (stats.diag.mailMissed or 0) + 1 end
     if what then Refresh() end
   end)
@@ -1869,12 +1881,22 @@ local function AutoBook()
   local safe = mailKnown and ownedKnown and not mailMore and (stats.mailWaiting or 0) == 0
     and mailReadAt > ownedReadAt and not posting
   local t = GetTime()
+  local gaps, open, missing = {}, 0, 0
   for id, p in pairs(me.pos) do
     local gap = 0
     if safe then
       local o = owned[id]
       gap = (p.units - p.sold) - (o and o.listed or 0) - (o and o.pending or 0) - BagCount(id) - (mailItems[id] or 0)
     end
+    gaps[id] = gap
+    if p.units > p.sold then open = open + 1 end
+    if gap > 0 then missing = missing + 1 end
+  end
+  -- most of your goods missing at the same moment is not a run of sales nobody saw: the list
+  -- of your auctions is wrong. Nothing is booked from it.
+  local distrust = missing > 3 and missing * 2 > open
+  for id, gap in pairs(gaps) do
+    if distrust then gap = 0 end
     local g = gapSeen[id]
     if gap <= 0 then
       gapSeen[id] = nil
@@ -1886,6 +1908,55 @@ local function AutoBook()
   end
 end
 ns.AutoBook = AutoBook
+
+-- A sale booked from the listing is a deduction: the units were found nowhere. When your
+-- auctions, read in full, still show units of that good that no position accounts for, the
+-- deduction was wrong: the sale is taken back - its profit removed, the units held again at
+-- what they cost. Only bookings of the last 26 hours can still be listed (a post lasts 24).
+function ns.UndoBooked()
+  if not me then return end
+  local now, spare, units, gone = time(), nil, 0, 0
+  for i = #me.ledger, 1, -1 do
+    local e = me.ledger[i]
+    if e[1] < now - 26 * 3600 then break end
+    if e[2] == "sale (booked from listing)" and (e[4] or 0) > 0 then
+      if not spare then
+        spare = {}                                -- name -> { id, listed units with no position behind them }
+        for id, o in pairs(owned) do
+          local p = me.pos[id]
+          local free = o.listed - (p and (p.units - p.sold) or 0)
+          local name = free > 0 and (p and p.name or ItemName(id))
+          if name then spare[name] = { id = id, n = free } end
+        end
+      end
+      local s = spare[e[3]]
+      if s and s.n > 0 then
+        local qty, gold, profit = e[4], e[5] or 0, e[6] or 0
+        local r = math.min(qty, s.n)
+        local share = r / qty
+        local cost = (gold - profit) * share      -- (what was booked = proceeds; less the profit = cost)
+        local p = me.pos[s.id]
+        if p and p.sold >= r then
+          p.sold, p.proceeds = p.sold - r, math.max(0, p.proceeds - gold * share)
+        elseif p then
+          p.units, p.cost = p.units + r, p.cost + cost
+        else
+          me.pos[s.id] = { name = e[3], units = r, cost = cost, sold = 0, proceeds = 0, depPaid = 0, depBack = 0,
+            at = e[1], last = e[1], target = e[7] or nil, lastPrice = e[7] or nil }
+        end
+        local back = math.floor(profit * share)
+        me.profit = (me.profit or 0) - back
+        e[4], e[5], e[6] = qty - r, math.floor(gold * (1 - share)), profit - back
+        if e[4] <= 0 then e[2], e[6] = "sale (booked from listing, taken back)", false end
+        s.n, units, gone = s.n - r, units + r, gone + back
+      end
+    end
+  end
+  if units > 0 then
+    Print(("Took back sales booked by mistake: %d units are still listed. %s of profit removed; they count as stock again."):format(units, Money(gone)))
+    Refresh()
+  end
+end
 
 function ns.WriteOff(id, n)
   local p = me.pos[id]
@@ -2991,13 +3062,21 @@ end
 
 ---------------------------------------------------------------- your auctions
 local function ReadOwned()
+  -- an update that arrives once the window is closed has nothing behind it: keep the last list
+  if not ahOpen then return end
   wipe(owned)
-  ownedKnown, ownedReadAt = true, GetTime()
-  -- with many auctions the list arrives in pages: ask for the rest (this event fires again)
-  if AH.HasFullOwnedAuctionResults and AH.RequestMoreOwnedAuctionResults then
+  -- With many auctions the list arrives in pages: ask for the rest (this event fires again).
+  -- Until the last page is in, the list is NOT known: counted as complete, every auction on a
+  -- page still to come looked gone, and was booked as sold at the next mailbox visit.
+  local complete = true
+  if AH.HasFullOwnedAuctionResults then
     local ok, full = pcall(AH.HasFullOwnedAuctionResults)
-    if ok and full == false then pcall(AH.RequestMoreOwnedAuctionResults) end
+    if ok and full == false then
+      complete = false
+      if AH.RequestMoreOwnedAuctionResults then pcall(AH.RequestMoreOwnedAuctionResults) end
+    end
   end
+  ownedKnown, ownedReadAt = complete, GetTime()
   for i = 1, (AH.GetNumOwnedAuctions and AH.GetNumOwnedAuctions() or 0) do
     local ok, info = pcall(AH.GetOwnedAuctionInfo, i)
     if ok and info and info.itemKey then
@@ -3018,6 +3097,7 @@ local function ReadOwned()
       end
     end
   end
+  if complete then Guard("taking back wrong bookings", ns.UndoBooked) end
 end
 
 ---------------------------------------------------------------- scanning (one request at a time)
