@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: QuickFlip
+## Notes: Scans stackable goods, tells you what to buy and what to post, and tracks every buy and sale.
+## Version: 0.1.0
+## SavedVariables: QuickFlipDB
+
+VendorData.lua
+Core.lua
+UI.lua

@@ -1,0 +1,60 @@
+# QuickFlip
+
+An auction house flipping assistant for World of Warcraft: Forever (interface 16001).
+
+QuickFlip watches cheap, high-volume stackable goods, tells you what to buy, what to post and at what price, and keeps a record of every buy and sale. It never buys or posts by itself: every action is one click of yours.
+
+## Install
+
+1. Download this repository and put its files in a folder named exactly `QuickFlip` inside `World of Warcraft\_forever_\Interface\AddOns\` (rename the downloaded folder: the game needs the folder name to match `QuickFlip.toc`).
+2. Restart the game (a `/reload` is not enough the first time).
+3. Type `/qf` to open the window.
+
+## How to use it
+
+1. Open the auction house and leave it open. QuickFlip scans prices about every 20 seconds.
+2. Open the Missions tab.
+3. Do the lines top to bottom. Each line has one button.
+4. Collect your mail, then post what arrived with the SELL lines.
+5. Come back later. Sales are booked from the mailbox; unsold goods get a new SELL line with a new price.
+
+A good needs about an hour of price readings before it can be judged, so expect little on the first visit.
+
+## The kinds of line
+
+Each kind has its own colour, shown as a bar at the left of the line. Point at a line in game to see what it is and what its button does.
+
+| Line | What it is |
+|---|---|
+| SELL (Post / Repost / Exit) | Stock in your bags that should be on the auction house. |
+| MAILBOX | A sale to book or unsold goods to take back. |
+| VENDOR DEAL | Listed for less than a vendor pays. Buy it, sell it to a vendor. |
+| WALL BUY | A few units listed well under the price where most of the stock sits. |
+| RANGE BUY | A good in the cheap part of its usual range, with a record of selling back up. |
+| NPC RUN | Goods a vendor in your capital sells for less than they fetch on the auction house, offered as one run sized to your gold and bag room. |
+| GO | A stop of your vendor run. A button at the vendor buys everything in one click. |
+
+## Tabs
+
+- **Missions**: what to do now.
+- **Settings**: every limit and every kind of buy, grouped by feature, with a line of help each.
+
+## Limits you should know
+
+- The game only lets an addon buy or post on a hardware click, so nothing is automatic.
+- Prices are only read while the auction house window is open.
+- Profit figures count the auction house cut and deposits. A sale booked without its mail is counted at the listed price.
+- Vendor runs stay in your capital city. Ammunition is left out by default.
+
+## Optional addons
+
+- **Crafter's Journal**: if installed, QuickFlip reads its vendor list and its saved price scans.
+- **TomTom**: used to point at the next vendor of a run.
+
+## Credits
+
+The vendor list in `VendorData.lua` (who sells what, where, and at what price) is generated from the vendor data of the Crafter's Journal addon by Bruno.
+
+## Status
+
+Early version, built and tested by one player on one realm. Expect rough edges; errors are printed in the chat window.
