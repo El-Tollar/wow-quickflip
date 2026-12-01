@@ -2,7 +2,7 @@
 local ADDON, ns = ...
 local Money = ns.Money
 
-local W, H, ROWS, ROW_H = 600, 600, 11, 40
+local W, H, ROWS, ROW_H = 600, 616, 11, 40
 local TABS = { { "steps", "Missions" }, { "session", "Session" }, { "settings", "Settings" } }
 local LIGHTS = { green = { 0.2, 0.85, 0.3 }, yellow = { 1, 0.82, 0.1 }, red = { 0.9, 0.2, 0.2 }, grey = { 0.4, 0.4, 0.45 } }
 
@@ -123,10 +123,12 @@ end
 local function PaintRaw()
   if not (win and win:IsShown()) then return end
   dirty = false
-  local today, week, all, stock = ns.Summary()
+  local today, week, all, stock, proj, goods = ns.Summary()
   local function sign(v) return (v >= 0 and "|cff33ff99+" or "|cffff6060") .. Money(v) .. "|r" end
   local pendUnits, pendGold = ns.Pending()
   win.summary:SetText(("Profit today %s   7 days %s   all %s   -   stock held %s"):format(sign(today), sign(week), sign(all), Money(stock)))
+  win.proj:SetText(goods > 0 and ("Projected profit from current stock: %s   |cff999999(%d goods, if each sells at its posting price)|r"):format(sign(proj), goods)
+    or "|cff999999Projected profit from current stock: nothing held|r")
   win.pending:SetText(pendUnits > 0 and ("|cff33ff99sold, awaiting payment: %d units, about %s|r"):format(pendUnits, Money(pendGold)) or "")
   win.status:SetText(ns.Status())
   win.cps:SetText(ns.CPS())
@@ -142,7 +144,7 @@ local function PaintRaw()
     if b:IsShown() then
       b:SetWidth(pitch - 1.5)
       b:ClearAllPoints()
-      b:SetPoint("TOPLEFT", 11 + nth * pitch, -56)
+      b:SetPoint("TOPLEFT", 11 + nth * pitch, -72)
       nth = nth + 1
     end
   end
@@ -269,7 +271,7 @@ local GROUPS = {
 
 local function BuildSettings(parent)
   local p = CreateFrame("Frame", nil, parent)
-  p:SetPoint("TOPLEFT", 12, -92)
+  p:SetPoint("TOPLEFT", 12, -108)
   p:SetPoint("BOTTOMRIGHT", -12, 30)
   local SIDE = 140
   local boxes, checks, pages, buttons = {}, {}, {}, {}
@@ -414,6 +416,11 @@ local function Build()
   win.summary:SetWidth(W - 24)
   win.summary:SetJustifyH("LEFT")
   win.summary:SetWordWrap(false)
+  win.proj = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.proj:SetPoint("TOPLEFT", 12, -50)
+  win.proj:SetWidth(W - 24)
+  win.proj:SetJustifyH("LEFT")
+  win.proj:SetWordWrap(false)
   -- on the title line, so the profit line below never runs out of the window
   win.pending = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   win.pending:SetPoint("TOPLEFT", 120, -15)
@@ -438,7 +445,7 @@ local function Build()
   for i, t in ipairs(TABS) do
     local b = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
     b:SetSize(71, 24)
-    b:SetPoint("TOPLEFT", 11 + (i - 1) * 72.5, -56)
+    b:SetPoint("TOPLEFT", 11 + (i - 1) * 72.5, -72)
     b:SetText(t[2])
     b.key = t[1]
     b:SetScript("OnClick", function() tab, offset = t[1], 0; Paint() end)
@@ -448,7 +455,7 @@ local function Build()
   for i = 1, ROWS do
     local r = CreateFrame("Frame", nil, win)
     r:SetSize(W - 24, ROW_H - 2)
-    r:SetPoint("TOPLEFT", 12, -90 - (i - 1) * ROW_H)
+    r:SetPoint("TOPLEFT", 12, -106 - (i - 1) * ROW_H)
     r:EnableMouse(true)
     local rbg = r:CreateTexture(nil, "BACKGROUND")
     rbg:SetAllPoints()

@@ -1915,7 +1915,7 @@ function ns.Positions()
 end
 
 function ns.Summary()
-  if not me then return 0, 0, 0, 0 end
+  if not me then return 0, 0, 0, 0, 0, 0 end
   local now, today, week, stock = time(), 0, 0, 0
   local midnight = now - (tonumber(date("%H", now)) * 3600 + tonumber(date("%M", now)) * 60 + tonumber(date("%S", now)))
   for i = #me.ledger, 1, -1 do
@@ -1926,8 +1926,19 @@ function ns.Summary()
       if e[1] >= midnight then today = today + e[6] end
     end
   end
-  for _, p in pairs(me.pos) do stock = stock + p.cost * (p.units - p.sold) / p.units end
-  return today, week, me.profit or 0, stock
+  -- what the unsold units would add if each sold at the price it is posted (or to be posted)
+  -- at: the same sum a sale is booked with, cut taken off. Deposits are left out: a sale
+  -- gives them back, an expiry loses them.
+  local proj, goods = 0, 0
+  for id, p in pairs(me.pos) do
+    local open = p.units - p.sold
+    if open > 0 then
+      local cost = p.cost * open / p.units
+      stock, goods = stock + cost, goods + 1
+      proj = proj + open * ns.ListedPrice(id) * (1 - S.cut / 100) - cost
+    end
+  end
+  return today, week, me.profit or 0, stock, math.floor(proj), goods
 end
 
 -- Sales the auction house shows as sold but hasn't paid out yet (payment takes about an hour),
