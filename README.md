@@ -18,7 +18,9 @@ QuickFlip watches cheap, high-volume stackable goods, tells you what to buy, wha
 4. Collect your mail, then post what arrived with the SELL lines.
 5. Come back later. Sales are booked from the mailbox; unsold goods get a new SELL line with a new price.
 
-A good needs about an hour of price readings before it can be judged, so expect little on the first visit.
+The addon ships with a snapshot of market data (`SeedData.lua`): about a week of prices and volumes for the goods it follows, and the vendors already seen, taken on one server for the Horde. On that server and faction it has ranges and volumes from the first minute. Anywhere else, or once the snapshot is more than a few hours old, a good needs about an hour of your own readings before it can be judged.
+
+To refresh the snapshot from your own scans: `/reload` in game, then `python tools/make_seed.py "<path to>/SavedVariables/QuickFlip.lua" Horde`. Only market data is copied, nothing about your characters, gold or trades.
 
 ## The kinds of line
 

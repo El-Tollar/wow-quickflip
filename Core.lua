@@ -3381,6 +3381,67 @@ local function ImportCJ(faction)
   Print(("Read %d auction house snapshot(s) from Crafter's Journal into the price history."):format(n))
 end
 
+-- SeedData.lua ships market data to start from: the price and volume history of the goods one
+-- player's scans followed, and the vendors that player saw. Each version of it is folded in
+-- once, for its own faction only, and only its readings from the last 7 days. Your own
+-- readings are kept: where both have the same 10 minutes, the two are combined. A vendor you
+-- have seen yourself is never replaced.
+function ns.ImportSeed(faction)
+  local seed = ns.Seed
+  ns.Seed = nil                                   -- (a megabyte of text: not kept in memory)
+  if not (H and V and type(seed) == "table" and seed.faction == faction) then return end
+  db.seedAt = db.seedAt or {}
+  if db.seedAt[faction] == seed.at then return end
+  db.seedAt[faction] = seed.at
+  local floor, goods = time() - KEEP_DAYS * 86400, 0
+  for id, text in pairs(seed.hist) do
+    local rows = {}
+    for b, lo, hi, q, sold in text:gmatch("(%d+):(%d+):(%d+):(%d+):(%-?%d+);") do
+      local t = seed.base + tonumber(b) * BUCKET
+      if t > floor then rows[#rows + 1] = { t, tonumber(lo), tonumber(hi), tonumber(q), tonumber(sold) } end
+    end
+    if #rows > 0 then
+      local h, mine = H[id], {}
+      if h then
+        for i = 1, #h.t do
+          rows[#rows + 1] = { h.t[i], h.lo[i], h.hi[i], h.q[i], h.s[i] }
+          mine[h.t[i]] = true
+        end
+      end
+      table.sort(rows, function(x, y) return x[1] < y[1] end)
+      h = { t = {}, lo = {}, hi = {}, q = {}, s = {} }
+      for _, r in ipairs(rows) do
+        local k = #h.t
+        if h.t[k] == r[1] then
+          -- the same 10 minutes from both: widest range; units sold are not added twice
+          h.lo[k], h.hi[k] = math.min(h.lo[k], r[2]), math.max(h.hi[k], r[3])
+          h.s[k] = math.max(h.s[k], r[5])
+        else
+          k = k + 1
+          h.t[k], h.lo[k], h.hi[k], h.q[k], h.s[k] = r[1], r[2], r[3], r[4], r[5]
+        end
+      end
+      H[id] = h
+      goods = goods + 1
+    end
+  end
+  local shops = 0
+  for id, v in pairs(seed.vendors) do
+    local old = V[id]
+    if not old or old.seed then
+      v.at, v.shared = time(), true
+      V[id] = v
+      shops = shops + 1
+    end
+  end
+  wipe(bands)
+  wipe(dists)
+  if goods > 0 or shops > 0 then
+    Print(("Loaded the shipped market data: price history for %d goods and %d vendor goods (read %s)."):format(
+      goods, shops, date("%d/%m %H:%M", seed.at)))
+  end
+end
+
 -- The Stats page: where things stand now, what happened today / this week / ever, how the
 -- finished flips did, which goods made or lost the most, and how the scanner is running.
 -- Everything comes from the ledger (every buy, post, sale and expiry) and the open positions.
@@ -3589,6 +3650,7 @@ local function OnEvent(event, ...)
     db.vendors = db.vendors or {}
     db.vendors[faction] = db.vendors[faction] or {}
     V = db.vendors[faction]
+    Guard("shipped market data", ns.ImportSeed, faction)
     local okSeed, seeded = pcall(SeedVendors, faction)
     stats.seeded = okSeed and seeded or 0
     local who = ((UnitName and UnitName("player")) or "?") .. "-" .. ((GetRealmName and GetRealmName()) or "")
