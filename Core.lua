@@ -26,15 +26,14 @@ local MAX_CANDIDATES = 8            -- green goods checked live each pass
 local ARMED = 900                   -- seconds a clicked BUY step keeps counting purchases as flips
 
 local DEFAULTS = {
-  maxPrice = 100,     -- silver: only goods at or under this price each
-  minListed = 1000,   -- only goods with at least this many units listed
+  minListed = 600,    -- only goods with at least this many units listed
   windowHours = 8,    -- the "recent" range looks back this far
   greenPct = 30,      -- green at or under this point of the range
   yellowPct = 60,     -- yellow up to this point, red above
   sellCapPct = 70,    -- the repost price may not be above this point of the range
   markup = 10,        -- % added to what you paid
-  flushHours = 4,     -- the repost price must have been reached within this long...
-  minFlushRate = 70,  -- ...in at least this % of the past trips from the buy level
+  minFlushRate = 70,  -- the repost price must have been reached while a post is up (2 / 8 / 24h, see mode)
+                      -- in at least this % of the past trips from the buy level
   minEntries = 3,     -- ...over at least this many trips
   macroHours = 24,    -- the wider view used to decide when to hold back
   trendDropPct = 8,   -- hold a good whose last 2h sit this % under its macro middle
@@ -71,7 +70,7 @@ local DEFAULTS = {
   sessMinAbove = 30,  -- Session: the repost price must have been reached in at least this % of hours watched
   sessHours = 72,     -- Session: how far back it looks
   sessMinSlots = 8,   -- Session: hours of readings a good needs (spread over 12h or more)
-  goldPct = 15,       -- % of your gold one good may hold
+  goldPct = 15,       -- % of everything you own (cash, unsold stock, sales awaiting payment) one good may hold
   volShare = 25,      -- % of the good's estimated daily volume you may hold
   minProfit = 20,     -- silver of total profit for a BUY step to be worth showing
   mode = 1,           -- how long posts stay up: 1 = Playing (2h), 2 = Sleeping (8h), 3 = Leaving (24h)
@@ -248,8 +247,12 @@ local MODE_NAMES = { "Playing", "Sleeping", "Leaving" }
 ns.MODE_NAMES = MODE_NAMES
 local function ListDur() return S.mode end
 ns.ListDur = ListDur
+-- The time a good is given to sell back up is the time your posts stay up: a record of
+-- climbing within 2 hours says nothing about a post that stays 24, and the other way round.
+local function FlushH() return DUR_HOURS[S.mode] or 2 end
 function ns.NextMode()
   S.mode = S.mode % 3 + 1
+  wipe(bands)
   ns.Print(("%s: posts now go up for %dh."):format(MODE_NAMES[S.mode], DUR_HOURS[S.mode]))
   if ns.Refresh then ns.Refresh() end
 end
@@ -269,9 +272,9 @@ local function Target(cost) return math.ceil(cost * (1 + S.markup / 100)) end
 local function Observe(id, price, qty, now)
   local h = H[id]
   if not h then
-    -- only cheap goods with a lot listed are worth remembering (a little slack so a good
-    -- hovering around the limits keeps its history)
-    if (price > S.maxPrice * 150 or qty < S.minListed * 0.5) and not (V and V[id] and not V[id].limited) then return end
+    -- only goods with a lot listed are worth remembering, whatever they cost (a little slack
+    -- so a good hovering around the limit keeps its history)
+    if qty < S.minListed * 0.5 and not (V and V[id] and not V[id].limited) then return end
     h = { t = {}, lo = {}, hi = {}, q = {}, s = {} }
     H[id] = h
   end
@@ -393,7 +396,7 @@ local function Band(id, now)
   end
   -- Flush record at a buy level E: of the past times the price was at or under E, how often
   -- did it reach E + markup within the flush time?
-  local win = S.flushHours * 3600
+  local win = FlushH() * 3600
   local function Flush(E)
     local T, tries, hits, times, i = Target(E), 0, 0, {}, 1
     while i <= n do
@@ -615,7 +618,8 @@ local function GoodScore(name)
   local speed, profit = 0, 0.25
   if r.sales >= 0.5 then
     local h = r.secs / r.sales / 3600
-    speed = math.max(0, math.min(1, 1 - (h - S.flushHours) / math.max(1, 12 - S.flushHours)))
+    local f = FlushH()
+    speed = math.max(0, math.min(1, 1 - (h - f) / math.max(f, 12 - f)))
   elseif r.sold > 0 then
     speed = 0.5                                    -- sold, but when isn't known
   end
@@ -917,7 +921,7 @@ end
 -- no buying more of something you already can't sell
 local function StuckReason(id, now)
   local p = me.pos[id]
-  if p and p.units > p.sold and now - (p.last or p.at) > S.flushHours * 2 * 3600 then
+  if p and p.units > p.sold and now - (p.last or p.at) > FlushH() * 2 * 3600 then
     return "you still hold unsold units from an earlier buy"
   end
 end
@@ -935,7 +939,7 @@ local function Signal(w, kind, now, target, win)
     end
   end
   sig[#sig + 1] = { id = w.id, name = w.name, t = now, target = target or w.band.target, kind = kind,
-    win = win or S.flushHours * 3600 }
+    win = win or FlushH() * 3600 }
   while #sig > 500 do table.remove(sig, 1) end
 end
 
@@ -964,6 +968,16 @@ local function ResolveSignals(now)
   end
 end
 
+-- Gold one good may still take. Its share is counted on everything you own - cash, unsold
+-- stock at cost, sales awaiting payment - not on the cash in your bags: counted on cash, the
+-- share shrank with every buy, until no lot was big enough to be worth a step. Never more
+-- than the cash at hand, nor than the limit on unsold stock.
+local function GoodBudget(invested, money, stock)
+  local _, pend = ns.Pending()
+  return math.min((money + stock + (pend or 0)) * S.goldPct / 100 - invested,
+    (money + stock) * S.maxStockPct / 100 - stock, money)
+end
+
 -- how many units to buy, walking the live listings from the cheapest up to the ceiling
 local function PlanBuy(c)
   local L = ladders[c.id]
@@ -972,7 +986,7 @@ local function PlanBuy(c)
   local cap = RecordCap(c.name, c.id, math.floor(c.band.perDay * S.volShare / 100) - OpenUnits(c.id))
   local invested = p and p.cost * (p.units - p.sold) / p.units or 0
   local money, stock = GetMoney(), StockHeld()
-  local gold = math.min(money * S.goldPct / 100 - invested, (money + stock) * S.maxStockPct / 100 - stock)
+  local gold = GoodBudget(invested, money, stock)
   local units, cost = 0, 0
   for _, t in ipairs(L.tiers) do
     if t.p > c.ceiling then break end
@@ -1000,7 +1014,7 @@ local function YoloPlan(id, b, L)
   local p = me.pos[id]
   local invested = p and p.cost * (p.units - p.sold) / p.units or 0
   local money, stock = GetMoney(), StockHeld()
-  local budget = math.min(money * S.goldPct / 100 - invested, (money + stock) * S.maxStockPct / 100 - stock)
+  local budget = GoodBudget(invested, money, stock)
   local cap = math.floor(b.perDay * S.yoloHours / 24 * S.volShare / 100) - OpenUnits(id)
   local cut, units, cost, best = S.cut / 100, 0, 0, nil
   for k = 1, #tiers - 1 do
@@ -1078,7 +1092,7 @@ local function WallPlan(id, listed, perDay, L)
   local p = me.pos[id]
   local invested = p and p.cost * (p.units - p.sold) / p.units or 0
   local money, stock = GetMoney(), StockHeld()
-  local budget = math.min(money * S.goldPct / 100 - invested, (money + stock) * S.maxStockPct / 100 - stock)
+  local budget = GoodBudget(invested, money, stock)
   -- Only goods with measured sales. With no sales seen there is no volume to size against, and
   -- "5% of what is listed" (the old fallback) let in goods with a lot listed and few buyers:
   -- those are the ones that sat unsold overnight.
@@ -1228,7 +1242,7 @@ local function NpcPlan(id, name, v, L)
   local p = me.pos[id]
   local invested = p and p.cost * (p.units - p.sold) / p.units or 0
   local money, stock = GetMoney(), StockHeld()
-  local budget = math.min(money * S.goldPct / 100 - invested, (money + stock) * S.maxStockPct / 100 - stock)
+  local budget = GoodBudget(invested, money, stock)
   local slotsTaken, goldTaken = ns.Promised(id)
   budget = math.min(budget - goldTaken, money - goldTaken)
   local stackSize = ns.StackSize(id, v)
@@ -1372,7 +1386,7 @@ local function Evaluate()
     local m, n = market[id], #h.t
     local fresh = m and now - m.at < 180
     local price, qty = fresh and m.min or h.lo[n], fresh and m.qty or h.q[n]
-    if price and qty and price <= S.maxPrice * 100 and qty >= S.minListed then
+    if price and qty and qty >= S.minListed then
       local name = ItemName(id)
       if name then
         tracked = tracked + 1
@@ -1410,7 +1424,7 @@ local function Evaluate()
       elseif not b.ceiling and b.flushN < S.minEntries then
         why = ("only %d of %d trips seen so far"):format(b.flushN, S.minEntries)
       elseif not b.ceiling then
-        why = ("climbed %d%% only %d of %d times within %dh"):format(S.markup, b.flushHit, b.flushN, S.flushHours)
+        why = ("climbed %d%% only %d of %d times within %dh"):format(S.markup, b.flushHit, b.flushN, FlushH())
       elseif w.price > b.ceiling then
         why = ("proven buy level is %s or less"):format(Money(b.ceiling))
       elseif b.perDay <= 0 then
@@ -3377,7 +3391,7 @@ local function ImportCJ(faction)
           -- ";itemID:lowest:auctions:median:units"
           for id, low, units in e.snap:gmatch(";(%d+):(%d+):%d+:%d+:(%d+)") do
             id, low, units = tonumber(id), tonumber(low), tonumber(units)
-            if low > 0 and (H[id] or (low <= S.maxPrice * 150 and units >= S.minListed * 0.5)) then
+            if low > 0 and (H[id] or units >= S.minListed * 0.5) then
               local a = add[id]
               if not a then a = {}; add[id] = a end
               a[#a + 1] = { b, low, low, units, 0 }
@@ -3667,6 +3681,11 @@ local function OnEvent(event, ...)
     -- (8 readings over 6 hours) would stick forever and keep every light grey
     S.minBuckets, S.minSpanHours = DEFAULTS.minBuckets, DEFAULTS.minSpanHours
     S.yolo = 0                                    -- the YOLO buy type is retired
+    -- once: the old floor of 1,000 units listed becomes the new default (a value you chose stays)
+    if (S.rev or 0) < 2 then
+      if S.minListed == 1000 then S.minListed = DEFAULTS.minListed end
+      S.rev = 2
+    end
     -- the two-way Playing / Leaving switch became three modes
     if S.away ~= nil or S.durAway ~= nil then
       S.mode = S.away == 1 and 3 or 1

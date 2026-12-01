@@ -7,7 +7,7 @@
 
 An auction house flipping assistant for World of Warcraft: Forever (interface 16001).
 
-QuickFlip watches cheap, high-volume stackable goods, tells you what to buy, what to post and at what price, and keeps a record of every buy and sale. It never buys or posts by itself: every action is one click of yours.
+QuickFlip watches high-volume stackable goods, tells you what to buy, what to post and at what price, and keeps a record of every buy and sale. It never buys or posts by itself: every action is one click of yours.
 
 ## Install
 

@@ -201,7 +201,6 @@ function ns.Refresh() dirty = true end
 -- a 0-1 setting is drawn as a tick box.
 local GROUPS = {
   { "Goods to watch", "Which goods the addon follows at all. Everything else is ignored.", {
-    { "maxPrice", "Highest price each (silver)", 1, 100000, "Only goods costing this much or less per unit are followed." },
     { "minListed", "Fewest units listed", 1, 10000000, "Only goods with at least this many units on the auction house." },
     { "scanGoodsOnly", "Scan stackable categories only", 0, 1, "Skips gear and other one-off items, so each scan is faster." },
     { "noVendorGoods", "Vendor goods: only under vendor price", 0, 1, "A good a vendor sells is bought on the auction house only for less than the vendor charges." },
@@ -214,15 +213,14 @@ local GROUPS = {
     { "macroHours", "Wider view (hours)", 6, 168, "The longer window used to see whether a good or the market is sliding." },
   } },
   { "Proof before buying", "A green light is not enough: the good must have shown it sells back up.", {
-    { "flushHours", "Must have sold up within (hours)", 1, 24, "After past dips to the buy level, the resale price had to be reached this fast." },
-    { "minFlushRate", "...in at least (% of dips)", 0, 100, "Share of those past dips that did come back in time." },
+    { "minFlushRate", "Sold back up in at least (% of dips)", 0, 100, "After past dips to the buy level, the resale price had to be reached while a post is up: 2, 8 or 24 hours, as set by the Playing / Sleeping / Leaving button." },
     { "minEntries", "...over at least (dips seen)", 1, 50, "How many past dips are needed before the record counts." },
     { "trendDropPct", "Skip a good that slid (%)", 1, 100, "No buy while its last 2 hours sit this far under its wider-view middle." },
     { "marketDropPct", "Stop all buys if market slid (%)", 1, 100, "No buys at all while the typical good is this far under its middle." },
     { "minProfit", "Smallest profit per buy (silver)", 0, 100000, "A buy expected to make less than this in total is not shown." },
   } },
   { "Money limits", "How much of your gold may be tied up.", {
-    { "goldPct", "Most gold in one good (%)", 1, 100, "Share of your gold a single good may take." },
+    { "goldPct", "Most gold in one good (%)", 1, 100, "Share of everything you own (cash, unsold stock, sales awaiting payment) a single good may take." },
     { "maxStockPct", "Most gold in unsold stock (%)", 1, 100, "All buying stops when unsold stock reaches this share of your gold." },
     { "volShare", "Most units (% of daily volume)", 1, 100, "Never hold more of a good than this share of what trades in a day." },
     { "cut", "Auction house cut (%)", 0, 50, "5 on your faction's house, 15 on the cross-faction one." },
