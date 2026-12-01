@@ -1,4 +1,4 @@
-## Le plus simple pour installer est simplement de dire à claude "Installe https://github.com/El-Tollar/wow-quickflip dans mon wow forever local" puis fermer et ré-ouvrir en jeu et ouvrir l'hv orgrimmar.
+## Le plus simple pour installer est simplement de dire à claude "Installe https://github.com/El-Tollar/wow-quickflip dans mon wow forever local", fermer et relancer le jeu puis ouvrir l'hv orgrimmar.
 
 ### L'addon est conçu pour être utilisé à Orgrimmar, notamment les missions d'achat PNJ se trouvent uniquement à orgrimmar pour ne pas perdre de temps en trajet inter-villes
 
