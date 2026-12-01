@@ -28,6 +28,10 @@ The addon ships with a snapshot of market data (`SeedData.lua`): about a week of
 
 To refresh the snapshot from your own scans: `/reload` in game, then `python tools/make_seed.py "<path to>/SavedVariables/QuickFlip.lua" Horde`. Only market data is copied, nothing about your characters, gold or trades.
 
+## Carrying a character to another computer
+
+`users/<character>.lua` holds one character's own record (stock, ledger, mail memory, settings), written by the same script. At login the addon loads it for that character only, and only when it is newer than what the computer already has. These files are public with the repository: they show what the character holds and trades. To have every commit refresh them and the snapshot: `cp tools/pre-commit .git/hooks/pre-commit`.
+
 ## The kinds of line
 
 Each kind has its own colour, shown as a bar at the left of the line. Point at a line in game to see what it is and what its button does.

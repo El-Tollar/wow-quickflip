@@ -1,0 +1,11 @@
+#!/bin/sh
+# QuickFlip: every commit carries fresh data. Rebuilds SeedData.lua (market data) and
+# users/<character>.lua (each character's own record) from the game's saved-variables file,
+# which the game writes on /reload or logout, and adds them to the commit.
+# Hooks are not part of a clone: install this one with
+#     cp tools/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+ROOT="$(git rev-parse --show-toplevel)"
+PY=python
+command -v python >/dev/null 2>&1 || PY=python3
+"$PY" "$ROOT/tools/make_seed.py" || { echo "pre-commit: the data could not be rebuilt, commit stopped" >&2; exit 1; }
+git add "$ROOT/SeedData.lua" "$ROOT/users" "$ROOT/QuickFlip.toc"

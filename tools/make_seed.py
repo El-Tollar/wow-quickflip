@@ -1,20 +1,34 @@
-"""Build SeedData.lua from a QuickFlip saved-variables file.
+"""Build SeedData.lua and users/<character>.lua from a QuickFlip saved-variables file.
 
-    python tools/make_seed.py "<...>/WTF/Account/<ACCOUNT>/SavedVariables/QuickFlip.lua" [Horde|Alliance]
+    python tools/make_seed.py ["<...>/WTF/Account/<ACCOUNT>/SavedVariables/QuickFlip.lua"] [Horde|Alliance]
 
-Only market data goes in: the price and volume history of every followed good, and the
-vendors that were seen (what they sell, at what price, where they stand). Nothing about the
-player is copied: no characters, gold, positions, ledger, sales or settings.
+With no path, the newest QuickFlip.lua under this game folder's WTF/Account/*/SavedVariables
+is used (the addon sits in <game>/Interface/AddOns/QuickFlip).
+
+SeedData.lua holds market data only: the price and volume history of every followed good, and
+the vendors that were seen. Nothing about the player.
+
+users/<character>.lua holds one character's own record (stock, ledger, mail memory, track
+record) and the account's settings, so that character can carry on from another computer:
+the addon loads it at login when it is newer than what that computer has. The files are
+listed in QuickFlip.toc, which this script keeps up to date. THESE FILES ARE PUBLIC if the
+repository is: they show what the character holds and trades.
 
 The game writes the saved-variables file on /reload or logout, so do one of those first.
 """
+import glob
 import os
 import re
 import sys
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 BS = chr(92)
 STR = '"(?:[^"' + BS + BS + ']|' + BS + BS + '.)*"'
 TOK = re.compile(r'\s*(?:(--[^\n]*)|(\{)|(\})|(\[)|(\])|(=)|(,)|(' + STR + r')|(-?(?:\d+\.?\d*(?:e[-+]?\d+)?|inf|nan))|(true|false|nil)|([A-Za-z_]\w*))', re.S)
+
+
+UNESC = re.compile(BS + BS + '(.)', re.S)
 
 
 def parse(text):
@@ -60,7 +74,7 @@ def parse(text):
                     nxt()
             return d
         if m.group(8):
-            return m.group(8)[1:-1].replace(BS + '"', '"')
+            return UNESC.sub(lambda e: {'n': '\n', 'r': '\r'}.get(e.group(1), e.group(1)), m.group(8)[1:-1])
         if m.group(9):
             t = m.group(9)
             return float(t) if ('.' in t or 'e' in t or 'n' in t) else int(t)
@@ -74,15 +88,88 @@ def parse(text):
 
 
 def lua_str(s):
-    return '"' + str(s).replace(BS, BS + BS).replace('"', BS + '"') + '"'
+    return '"' + str(s).replace(BS, BS + BS).replace('"', BS + '"').replace('\n', BS + 'n').replace('\r', BS + 'r') + '"'
+
+
+def lua_val(v, out):
+    """Any saved value, written back as Lua."""
+    if isinstance(v, dict):
+        out.append('{')
+        for k, x in v.items():
+            if x is None:
+                continue
+            out.append('[%s]=' % (lua_str(k) if isinstance(k, str) else lua_num(k)))
+            lua_val(x, out)
+            out.append(',')
+        out.append('}')
+    elif isinstance(v, bool):
+        out.append('true' if v else 'false')
+    elif isinstance(v, str):
+        out.append(lua_str(v))
+    else:
+        out.append(lua_num(v))
+
+
+def lua_num(n):
+    if isinstance(n, float):
+        if n != n:
+            return '0'
+        if n in (float('inf'), float('-inf')):
+            return 'math.huge' if n > 0 else '-math.huge'
+        return repr(n)
+    return str(n)
+
+
+def write_users(db, saved):
+    """users/<character>.lua for every character with something recorded, and the .toc lines."""
+    udir = os.path.join(ROOT, 'users')
+    os.makedirs(udir, exist_ok=True)
+    files = []
+    for who, me in sorted((db.get('chars') or {}).items()):
+        if not isinstance(me, dict) or not (me.get('ledger') or me.get('pos')):
+            continue
+        fname = re.sub(r'[^A-Za-z0-9-]', '_', str(who).rstrip('-')) or 'character'
+        out = ['local _, ns = ...\n',
+               '-- One character\'s own record, written by tools/make_seed.py; don\'t edit by hand.\n',
+               '-- Loaded at login by that character only, and only when it is newer than what this\n',
+               '-- computer already has (see ns.ImportUser in Core.lua).\n',
+               'ns.Users = ns.Users or {}\n',
+               'ns.Users[%s] = { at = %d, settings = ' % (lua_str(who), int(me.get('savedAt') or saved))]
+        lua_val(db.get('settings') or {}, out)
+        out.append(', data = ')
+        lua_val(me, out)
+        out.append(' }\n')
+        path = os.path.join(udir, fname + '.lua')
+        with open(path, 'w', encoding='utf-8', errors='surrogateescape', newline='\n') as f:
+            f.write(''.join(out))
+        files.append(fname + '.lua')
+        print('%s: %s, %.0f KB' % (path, who, os.path.getsize(path) / 1024))
+    toc = os.path.join(ROOT, 'QuickFlip.toc')
+    raw = open(toc, encoding='utf-8', newline='').read()
+    nl = '\r\n' if '\r\n' in raw else '\n'
+    lines = [l for l in raw.replace('\r\n', '\n').split('\n') if not l.lower().startswith('users')]
+    at = lines.index('Core.lua')
+    lines[at:at] = ['users' + BS + f for f in files]
+    new = nl.join(lines)
+    if new != raw:
+        with open(toc, 'w', encoding='utf-8', newline='') as f:
+            f.write(new)
 
 
 def main():
-    if len(sys.argv) < 2:
-        raise SystemExit(__doc__)
-    src = sys.argv[1]
-    faction = sys.argv[2] if len(sys.argv) > 2 else 'Horde'
-    db = parse(open(src, encoding='utf-8', errors='replace').read())
+    args = sys.argv[1:]
+    faction = 'Horde'
+    if args and args[-1] in ('Horde', 'Alliance'):
+        faction = args.pop()
+    if args:
+        src = args[0]
+    else:
+        found = glob.glob(os.path.join(ROOT, '..', '..', '..', 'WTF', 'Account', '*', 'SavedVariables', 'QuickFlip.lua'))
+        if not found:
+            print('no saved-variables file found under the game folder: nothing rebuilt')
+            return
+        src = max(found, key=os.path.getmtime)
+    db = parse(open(src, encoding='utf-8', errors='surrogateescape').read())
     hist = (db.get('hist') or {}).get(faction) or {}
     vendors = (db.get('vendors') or {}).get(faction) or {}
     saved = int(os.path.getmtime(src))
@@ -128,10 +215,11 @@ def main():
             fields.append('name = ' + lua_str(v['name']))
         out.append('V[%d] = { %s }' % (gid, ', '.join(fields)))
         nv += 1
-    dst = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'SeedData.lua')
-    with open(dst, 'w', encoding='utf-8', newline='\n') as f:
+    dst = os.path.join(ROOT, 'SeedData.lua')
+    with open(dst, 'w', encoding='utf-8', errors='surrogateescape', newline='\n') as f:
         f.write('\n'.join(out) + '\n')
     print('%s: %d goods, %d readings, %d vendor goods, %.0f KB' % (dst, goods, rows, nv, os.path.getsize(dst) / 1024))
+    write_users(db, saved)
 
 
 if __name__ == '__main__':

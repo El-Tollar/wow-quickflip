@@ -1909,6 +1909,28 @@ local function AutoBook()
 end
 ns.AutoBook = AutoBook
 
+-- users/<character>.lua carries a character's own record (stock, ledger, mail memory, track
+-- record) from one computer to another. It replaces what this computer has for that character
+-- only when it is newer: each computer stamps the record when the game saves it (logout or
+-- /reload), and the file carries the stamp of the save it was made from. A record with no
+-- stamp but with trades in it dates from before stamps existed: it is never replaced.
+function ns.ImportUser(who)
+  local u = ns.Users and ns.Users[who]
+  if not (u and type(u.at) == "number" and type(u.data) == "table") then return end
+  local mine = db.chars[who]
+  local have = 0
+  if mine then
+    have = mine.savedAt or (((mine.ledger and #mine.ledger > 0) or (mine.pos and next(mine.pos))) and math.huge) or 0
+  end
+  if u.at <= have then return end
+  u.data.savedAt = u.at
+  db.chars[who] = u.data
+  if type(u.settings) == "table" then
+    for k, v in pairs(u.settings) do S[k] = v end
+  end
+  Print(("Loaded this character's record saved on %s from the addon folder (stock, ledger, settings)."):format(date("%d/%m %H:%M", u.at)))
+end
+
 -- A sale booked from the listing is a deduction: the units were found nowhere. When your
 -- auctions, read in full, still show units of that good that no position accounts for, the
 -- deduction was wrong: the sale is taken back - its profit removed, the units held again at
@@ -3795,6 +3817,8 @@ local function OnEvent(event, ...)
     local okSeed, seeded = pcall(SeedVendors, faction)
     stats.seeded = okSeed and seeded or 0
     local who = ((UnitName and UnitName("player")) or "?") .. "-" .. ((GetRealmName and GetRealmName()) or "")
+    Guard("shipped character save", ns.ImportUser, who)
+    ns.Users = nil                                -- (other characters' saves are of no use here)
     db.chars[who] = db.chars[who] or {}
     me = db.chars[who]
     me.pos, me.closed, me.ledger, me.seen = me.pos or {}, me.closed or {}, me.ledger or {}, me.seen or {}
@@ -3902,6 +3926,8 @@ local function OnEvent(event, ...)
     quote = nil
   elseif event == "COMMODITY_PURCHASE_SUCCEEDED" then
     OnPurchaseSucceeded()
+  elseif event == "PLAYER_LOGOUT" then
+    if me then me.savedAt = time() end            -- (see ns.ImportUser)
   elseif event == "OWNED_AUCTIONS_UPDATED" then
     if out and out.kind == "owned" then out = nil end
     ReadOwned()
@@ -3932,7 +3958,7 @@ local function OnEvent(event, ...)
   end
 end
 f:SetScript("OnEvent", function(_, event, ...) Guard(event, OnEvent, event, ...) end)
-for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED",
+for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_LOGOUT", "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED",
   "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_UPDATED",
   "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED",
   "OWNED_AUCTIONS_UPDATED", "AUCTION_HOUSE_AUCTION_CREATED", "AUCTION_HOUSE_SHOW_ERROR", "AUCTION_CANCELED",

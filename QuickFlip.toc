@@ -6,5 +6,7 @@
 
 VendorData.lua
 SeedData.lua
+users\El.lua
+users\Exxil.lua
 Core.lua
 UI.lua
