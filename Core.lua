@@ -207,24 +207,31 @@ local function LastBag()
   return math.max(NUM_TOTAL_EQUIPPED_BAG_SLOTS or 0, (Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag) or 0, NUM_BAG_SLOTS or 4)
 end
 
--- Units actually sitting in your bags, counted slot by slot. (The game's own item count can
--- include places an auction can't be posted from, which made a post ask for more than there was.)
+-- Units actually sitting in your bags, cached in memory between BAG_UPDATE events so UI
+-- refreshes and steps don't rescan every bag slot dozens of times per second.
 local function BagCount(id)
   local CC = C_Container
   if not (CC and CC.GetContainerItemInfo) then
     if C_Item and C_Item.GetItemCount then return C_Item.GetItemCount(id) or 0 end
     return (GetItemCount and GetItemCount(id)) or 0
   end
-  local n = 0
-  for bag = 0, LastBag() do
-    for slot = 1, (CC.GetContainerNumSlots(bag) or 0) do
-      if CC.GetContainerItemID(bag, slot) == id then
-        local info = CC.GetContainerItemInfo(bag, slot)
-        n = n + ((info and info.stackCount) or 1)
+  local cache = ns.bagCache
+  if not cache then
+    cache = {}
+    for bag = 0, LastBag() do
+      for slot = 1, (CC.GetContainerNumSlots(bag) or 0) do
+        local sid = CC.GetContainerItemID(bag, slot)
+        if sid then
+          local info = CC.GetContainerItemInfo(bag, slot)
+          if not (info and info.isBound) then
+            cache[sid] = (cache[sid] or 0) + ((info and info.stackCount) or 1)
+          end
+        end
       end
     end
+    ns.bagCache = cache
   end
-  return n
+  return cache[id] or 0
 end
 
 local function FindInBags(id)
@@ -380,12 +387,16 @@ local function Band(id, now)
   -- minutes: two readings scaled up to a day turned one cancelled lot into "6,000 sold a day".
   -- It still counts cancelled and reposted listings as sales, so it is capped at twice what is
   -- listed and is only an upper bound on real demand.
-  local vsold, vcnt = 0, 0
+  local vsold, vcnt, mids72 = 0, 0, {}
   for i = 1, n do
-    if h.t[i] >= now - 72 * 3600 then vsold, vcnt = vsold + h.s[i], vcnt + 1 end
+    if h.t[i] >= now - 72 * 3600 then
+      vsold, vcnt = vsold + h.s[i], vcnt + 1
+      mids72[#mids72 + 1] = (h.lo[i] + h.hi[i]) / 2
+    end
   end
   c.volBuckets = vcnt
   c.perDay = vcnt > 0 and math.min(vsold / (vcnt * BUCKET / 86400), (h.q[n] or 0) * 2) or 0
+  if #mids72 >= 12 then c.med72 = Median(mids72) end
   if cnt < S.minBuckets or (last - first) < S.minSpanHours * 3600 then c.thin = true return c end
   table.sort(v)
   local trim = #v >= 20 and 1 or 0
@@ -394,6 +405,8 @@ local function Band(id, now)
   if macroFirst and last - macroFirst >= 6 * 3600 and #mids >= 12 then
     c.med, c.recent, c.priorLow = Median(mids), Median(recent), priorLow
   end
+  -- Fair historical anchor (lower of 24h and 72h medians) to reject artificial price walls
+  c.fair = (c.med and c.med72 and math.min(c.med, c.med72)) or c.med or c.med72
   -- Flush record at a buy level E: of the past times the price was at or under E, how often
   -- did it reach E + markup within the flush time?
   local win = FlushH() * 3600
@@ -507,29 +520,63 @@ function ns.IsAmmo(id)
 end
 
 local function OpenUnits(id, npc)
-  -- One lot of a good at a time. While any of it is unsold from an earlier buy (listed, in the
-  -- mail or in your bags), or simply sitting in your bags, this answers with a number so large
-  -- that every buy plan (range, wall, yolo, session, NPC) finds no room left and proposes
-  -- nothing. A good is bought again only once you hold none of it anywhere.
-  local p = me.pos[id]
-  if p and p.units - p.sold > 0 then return 1e9 end
-  if BagCount(id) > 0 then return 1e9 end
   if S.noAmmo == 1 and ns.IsAmmo(id) then return 1e9 end   -- banned: same answer, so no buy of any type
   -- A good a vendor sells without limit is never bought on the auction house at the vendor's
   -- price or more: whoever lists it can restock from the vendor for less than you paid them.
-  -- Listed under the vendor's price it is fair game. (The buy steps also drop any plan whose
-  -- average price reaches the vendor's; an NPC run asks with npc = true and is not stopped.)
   if not npc and S.noVendorGoods == 1 then
     local vp, m = ns.VendorSold(id), market[id]
     if vp and not (m and m.min < vp) then return 1e9 end
   end
+  -- One active lot at a time, EXCEPT when a proven seller (>= 85% sold, or tiny remainder <= 50s)
+  -- only has a few crumbs left: deduct the remainder from the cap instead of blocking new buys.
+  local p, bags = me.pos[id], BagCount(id)
+  if p then
+    local open = p.units - p.sold
+    if open > 0 then
+      local remCost = p.units > 0 and (p.cost * open / p.units) or 0
+      local isCrumb = p.sold > 0 and (open <= p.units * 0.15 or (open <= p.units * 0.25 and remCost <= 5000))
+      if not isCrumb then return 1e9 end
+      return math.max(open, bags)
+    end
+  end
+  if bags > 0 then
+    local unitEst = (market[id] and market[id].min) or 10000
+    if bags * unitEst <= 5000 then return bags end
+    return 1e9
+  end
   return 0
 end
 
--- what the unsold units cost you, across every good
+-- Sold units awaiting AH mailbox payout (~1h delay), adjusted for any sales already collected
+-- at the mailbox since the auction list was last read. Persisted in me.pendingById across /reload.
+function ns.EffPending(id, p)
+  p = p or (me and me.pos and me.pos[id])
+  if not p then return 0, 0 end
+  local open = math.max(0, (p.units or 0) - (p.sold or 0))
+  if open <= 0 then return 0, 0 end
+  local pb = me and me.pendingById and me.pendingById[id]
+  if pb and (pb.qty or 0) > 0 then
+    local booked = math.max(0, (p.sold or 0) - (pb.soldBase or p.sold or 0))
+    local q = math.min(open, math.max(0, pb.qty - booked))
+    if q <= 0 then return 0, 0 end
+    return q, math.floor((pb.gold or 0) * (q / pb.qty) + 0.5)
+  end
+  local o = owned[id]
+  if o and (o.pending or 0) > 0 then
+    local q = math.min(open, o.pending)
+    return q, math.floor((o.pendingGold or 0) * (q / o.pending) + 0.5)
+  end
+  return 0, 0
+end
+
+-- what the unsold units cost you, across every good (excluding units already sold awaiting payout)
 local function StockHeld()
   local stock = 0
-  for _, p in pairs(me.pos) do stock = stock + p.cost * (p.units - p.sold) / p.units end
+  for id, p in pairs(me.pos) do
+    local pend = ns.EffPending(id, p)
+    local unsold = math.max(0, (p.units - p.sold) - pend)
+    if p.units > 0 and unsold > 0 then stock = stock + p.cost * unsold / p.units end
+  end
   return stock
 end
 
@@ -557,20 +604,24 @@ local function ClosePosition(id, dropped)
     profit = math.floor(p.proceeds - costSold - (p.depPaid - p.depBack)) }
   while #c > 200 do table.remove(c, 1) end
   me.pos[id] = nil
+  if me.pendingById then me.pendingById[id] = nil end
+  if owned[id] then owned[id].pending, owned[id].pendingGold = 0, 0 end
 end
 
 ---------------------------------------------------------------- track record per good
 -- What your own trades in a good have shown, kept by name:
 --   posts, posted (units, counting a unit again each time it is reposted), hours (time on the
 --   market), sold (units), sales and secs (for the typical time from post to sale), profit and
---   cost (of the units sold), expired (posts that came back).
--- Old results fade: everything halves every 7 days, so a good that has changed is re-judged.
-local REC_FIELDS = { "posts", "posted", "hours", "sold", "sales", "secs", "profit", "cost", "expired" }
+--   cost (of the units sold), expired (posts that came back), depLost (copper of deposits lost
+--   on expired posts), postVal (total listed value across posts, to weigh deposit bleed).
+-- Old results fade: everything in REC_FIELDS halves every 7 days, while rawPosts / rawSold /
+-- dryPosts / rawExp / coolUntil track exact state so time decay never causes amnesia.
+local REC_FIELDS = { "posts", "posted", "hours", "sold", "sales", "secs", "profit", "cost", "expired", "depLost", "postVal" }
 local function Rec(name)
   local r = me.rec[name]
   local now = time()
   if not r then
-    r = { t = now }
+    r = { t = now, rawPosts = 0, rawSold = 0, dryPosts = 0, rawExp = 0, coolHits = 0 }
     for _, k in ipairs(REC_FIELDS) do r[k] = 0 end
     me.rec[name] = r
   elseif now - (r.t or now) > 3600 then
@@ -581,41 +632,49 @@ local function Rec(name)
   return r
 end
 
-local function RecPost(name, qty, dur)
+local function RecPost(name, qty, dur, dep, price)
   local r, now = Rec(name), time()
   r.posted = r.posted + qty
+  r.postVal = (r.postVal or 0) + qty * (price or 0)
   -- several lots of one good posted within 10 minutes are one post, on the market once
   if now - (r.lastPost or 0) > 600 then
     r.posts, r.hours = r.posts + 1, r.hours + (DUR_HOURS[dur] or 2)
+    r.rawPosts = (r.rawPosts or 0) + 1
+    r.dryPosts = (r.dryPosts or 0) + 1
   end
+  r.lastDep = dep or r.lastDep
   r.lastPost = now
 end
 
 local function RecSale(name, n, profit, cost, secs)
   local r = Rec(name)
   r.sold, r.profit, r.cost = r.sold + n, r.profit + profit, r.cost + cost
+  r.rawSold = (r.rawSold or 0) + n
   if secs and secs >= 0 then r.sales, r.secs = r.sales + 1, r.secs + secs end
+  -- a profitable sale rehabilitates the good at once (an exit at a loss does not)
+  if profit > 0 then
+    r.dryPosts, r.coolHits, r.coolUntil = 0, 0, nil
+  end
 end
 
 -- Units of a good your listings sold per hour on the market: demand as you actually met it.
 local function SoldPerHour(r) return r.hours > 0 and r.sold / r.hours or 0 end
 
--- The score, 0-100. Volume-aware: "demand" asks whether the market would take one of your
--- usual lots within the selling window, not whether every unit you listed sold. Listing 2000
--- and selling 1000 in two hours is a good good listed too big, and scores high on demand;
--- the lot size is handled separately (LearnedCap).
+-- The score, 0-100. Volume-aware and deposit-aware:
 --   demand  units sold per hour x the selling window, against your usual lot
 --   speed   typical time from post to sale: full marks inside the flush time, none at 12h
---   profit  result per unit sold: -10% = 0, break-even = half, +5% or more = full
---   expiry  share of posts that did not come back
--- With few posts the score is pulled towards neutral (60): one result proves little.
+--   profit  net result (sales profit minus lost deposits) against lot cost
+--   expiry  weighs gold lost to deposits (65%) and expired post rate (35%), so 1c deposits
+--           aren't punished like 1g deposits
 -- Returns the score and the record (nil when the good has never been posted).
 local function GoodScore(name)
   local r = me.rec and me.rec[name]
-  if not r or r.posts < 0.5 then return 60, nil end
-  local lot = r.posted / math.max(1, r.posts)
+  local effPosts = r and math.max(r.posts or 0, math.min(4, r.rawPosts or 0)) or 0
+  if not r or effPosts < 0.5 then return 60, nil end
+  local posts = math.max(1, r.posts or 1)
+  local lot = r.posted / posts
   local demand = math.min(1, SoldPerHour(r) * S.sellHours / math.max(1, lot))
-  local speed, profit = 0, 0.25
+  local speed, profit = 0, 0.30
   if r.sales >= 0.5 then
     local h = r.secs / r.sales / 3600
     local f = FlushH()
@@ -623,50 +682,127 @@ local function GoodScore(name)
   elseif r.sold > 0 then
     speed = 0.5                                    -- sold, but when isn't known
   end
+  local depLost = r.depLost or 0
+  local avgLotVal = (r.postVal or 0) > 0 and (r.postVal / posts) or math.max(1, r.cost or 10000)
   if r.sold > 0 and r.cost > 0 then
-    local m = r.profit / r.cost
+    local m = (r.profit - depLost) / r.cost
     profit = m >= 0 and (0.5 + math.min(0.5, m / 0.05 * 0.5)) or (0.5 + math.max(-0.5, m / 0.10 * 0.5))
+  elseif depLost > 0 then
+    local bleed = depLost / math.max(1, avgLotVal)
+    profit = math.max(0, 0.35 - math.min(0.35, bleed / 0.08 * 0.35))
   end
-  local expiry = 1 - math.min(1, r.expired / math.max(1, r.posts))
+  local expRate = math.min(1, (r.expired or 0) / posts)
+  local depDrag = math.min(1, (depLost / math.max(1, avgLotVal)) / 0.06)
+  local expiry = 1 - (0.35 * expRate + 0.65 * depDrag)
   local wsum = math.max(1, S.wDemand + S.wSpeed + S.wProfit + S.wExpiry)
   local raw = (demand * S.wDemand + speed * S.wSpeed + profit * S.wProfit + expiry * S.wExpiry) / wsum
-  local trust = r.posts / (r.posts + 5)
+  local trust = effPosts / (effPosts + 4)
   return math.floor((0.6 * (1 - trust) + raw * trust) * 100 + 0.5), r
 end
 ns.GoodScore = GoodScore
 
--- A good with at least 3 posts behind it and a score under the minimum is not bought.
-local function PoorRecord(name)
-  local score, r = GoodScore(name)
-  if r and r.posts >= 3 and score < S.scoreMin then
-    return ("poor record: score %d, %d of %d listed units sold"):format(score, r.sold, r.posted)
+-- Dynamic profile for a good:
+--   tier:     "banned" | "cooldown" | "probe" | "cautious" | "cruise" | "boost"
+--   sizeMult: lot-size multiplier (0.35 probe -> 1.0 cruise -> 1.30 boost; 0.20 when struggling)
+--   extraPct: extra margin points demanded on sluggish goods (0 on healthy/new goods)
+function ns.GoodProfile(name, id)
+  local bans = me and me.bans
+  if bans and ((id and bans[id]) or (name and name ~= "" and bans[name:lower()])) then
+    return { tier = "banned", score = 0, sizeMult = 0, extraPct = 0, why = "banned (/qf unban to allow)" }
   end
+  local score, r = GoodScore(name)
+  local now = time()
+  if not r then
+    return { tier = "probe", score = 60, sizeMult = 0.35, extraPct = 0 }
+  end
+  -- Check or trigger temporary cooldown after repeated dry posts (never permanent: retries automatically).
+  -- Profitable goods are never paused; near-free deposits (<50c) get 5 dry posts before pausing.
+  local dry, rawExp, rawPosts = r.dryPosts or 0, r.rawExp or 0, r.rawPosts or math.floor((r.posts or 0) + 0.5)
+  local rawSold = r.rawSold or math.floor((r.sold or 0) + 0.5)
+  local netLoss = (r.profit or 0) <= (r.depLost or 0)
+  local minDry = (r.depLost or 0) >= 50 and 3 or 5
+  if not (r.coolUntil and r.coolUntil > now) and netLoss and (rawSold == 0 or score < S.scoreMin) then
+    local triggerExp = dry >= minDry and rawExp >= 2 and rawExp > (r.lastCoolExp or 0)
+    local triggerDry = dry >= (minDry + 1) and score < S.scoreMin and rawPosts >= (r.lastCoolPost or 0) + 2
+    if triggerExp or triggerDry then
+      r.coolHits = (r.coolHits or 0) + 1
+      local hrs = r.coolHits == 1 and 18 or (r.coolHits == 2 and 48 or 96)
+      r.coolUntil = math.max(r.lastPost or now, now - 3600) + hrs * 3600
+      r.lastCoolExp, r.lastCoolPost = rawExp, rawPosts
+    end
+  end
+  if r.coolUntil and r.coolUntil > now then
+    local leftH = math.max(0.1, (r.coolUntil - now) / 3600)
+    return { tier = "cooldown", score = score, sizeMult = 0, extraPct = 15, coolHours = leftH,
+      why = ("cooling down %.1fh (%d dry posts; retries automatically)"):format(leftH, dry) }
+  end
+  -- Risk premium on margin: healthy/new goods pay normal markup; sluggish ones must offer a deeper discount
+  local extra = 0
+  if score < 60 then extra = math.min(18, (60 - score) * 0.45) end
+  if dry >= 2 then extra = math.max(extra, math.min(15, (dry - 1) * 4)) end
+  extra = math.floor(extra * 10 + 0.5) / 10
+  -- Progressive lot sizing: Probe -> Cautious -> Cruise -> Boost
+  local mult, tier
+  if rawSold <= 0 then
+    tier = "probe"
+    mult = rawPosts >= 1 and 0.25 or 0.35
+  elseif score >= 78 and rawPosts >= 2 and r.posted > 0 and (r.sold / r.posted) >= 0.75 then
+    tier = "boost"
+    mult = 1.30
+  elseif score < 55 or dry >= 2 then
+    tier = "cautious"
+    mult = 0.20 + math.min(1, math.max(0, score - 35) / 20) * 0.50
+  else
+    tier = "cruise"
+    mult = 0.75 + (score - 55) / 23 * 0.30
+  end
+  return { tier = tier, score = score, sizeMult = mult, extraPct = extra, r = r }
+end
+
+function ns.ReqMarkup(name, basePct)
+  local prof = ns.GoodProfile(name)
+  local scale = basePct > S.markup and (basePct / math.max(1, S.markup)) or 1
+  return basePct + math.min(25, prof.extraPct * math.min(1.5, scale))
+end
+
+-- Only manual bans and active temporary cooldowns block a good outright; low-scoring goods
+-- stay eligible at smaller probe sizes and higher required margins.
+local function PoorRecord(name, id)
+  local prof = ns.GoodProfile(name, id)
+  return prof.why
 end
 
 -- The most units worth holding of a good, from what it has actually absorbed: units sold per
 -- hour x the selling window. If nearly everything you listed sold, real demand was higher than
--- you tested, so the cap is allowed to grow by half. Nil until there are 2 posts to go on.
+-- you tested, so the cap is allowed to grow. Nil until there are 2 posts with a sale to go on.
 local function LearnedCap(name)
   local r = me.rec and me.rec[name]
-  if not r or r.posts < 2 or r.hours <= 0 then return nil end
+  if not r or (r.rawPosts or r.posts or 0) < 2 or r.hours <= 0 or (r.sold or 0) <= 0 then return nil end
   local cap = SoldPerHour(r) * S.sellHours
-  if r.posted > 0 and r.sold / r.posted >= 0.9 then cap = cap * 1.5 end
+  if r.posted > 0 and r.sold / r.posted >= 0.85 then cap = cap * 1.6 end
   return cap
 end
 
--- how many units a plan may take, after the record has had its say
-local function RecordCap(name, id, cap)
+-- how many units a plan may take, after the dynamic sizing profile has had its say
+local function RecordCap(name, id, cap, npc)
+  if cap <= 0 then return 0 end
+  local prof = ns.GoodProfile(name, id)
+  if prof.sizeMult <= 0 then return 0 end
   local learned = LearnedCap(name)
-  if learned then cap = math.min(cap, math.floor(learned) - OpenUnits(id)) end
-  return math.floor(cap * math.min(1, GoodScore(name) / 80))
+  if learned then cap = math.min(cap, math.max(1, math.floor(learned)) - OpenUnits(id, npc)) end
+  if cap <= 0 then return 0 end
+  return math.max(1, math.floor(cap * prof.sizeMult + 0.5))
 end
 
 function ns.Records()
   local out = {}
   if not (me and me.rec) then return out end
   for name, r in pairs(me.rec) do
-    if r.posts >= 0.5 then
-      out[#out + 1] = { name = name, score = (GoodScore(name)), r = r, perWindow = SoldPerHour(r) * S.sellHours,
+    if (r.posts or 0) >= 0.25 or (r.rawPosts or 0) >= 1 then
+      local prof = ns.GoodProfile(name)
+      out[#out + 1] = { name = name, score = prof.score, tier = prof.tier, sizeMult = prof.sizeMult,
+        extraPct = prof.extraPct, coolHours = prof.coolHours, r = r,
+        perWindow = SoldPerHour(r) * S.sellHours,
         hours = r.sales >= 0.5 and r.secs / r.sales / 3600 or nil }
     end
   end
@@ -682,7 +818,26 @@ function ns.Drop(id)
   Refresh()
 end
 
+-- When buying a fresh lot of a good that still has a small unsold remainder from a mostly-sold
+-- position, book the already-sold share into me.closed first so the new lot starts clean.
+function ns.RolloverPos(id)
+  local p = me.pos[id]
+  if not (p and p.sold > 0 and p.units > p.sold) then return end
+  local pendQ, pendG = ns.EffPending(id, p)
+  local open = p.units - p.sold
+  local remCost = p.cost * open / p.units
+  local name = p.name
+  p.units, p.cost = p.sold, p.cost - remCost
+  ClosePosition(id)
+  me.pos[id] = { name = name, units = open, cost = remCost, sold = 0, proceeds = 0,
+    depPaid = 0, depBack = 0, at = time() }
+  if pendQ > 0 and me.pendingById then
+    me.pendingById[id] = { qty = math.min(open, pendQ), gold = pendG, soldBase = 0 }
+  end
+end
+
 local function RecordBuy(id, qty, total)
+  ns.RolloverPos(id)
   local name = ItemName(id) or ("item " .. id)
   local p = me.pos[id]
   if not p then
@@ -842,6 +997,9 @@ local function ReadMail(i, now, used, collected)
           -- which pushed a day of real entries out of the 2,000 the ledger keeps)
           local r = Rec(item)
           r.expired = r.expired + 1
+          r.rawExp = (r.rawExp or 0) + 1
+          local oneDep = (pos.posts or 0) > 0 and (pos.depPaid / pos.posts) or (r.lastDep or 0)
+          r.depLost = (r.depLost or 0) + math.max(0, oneDep)
           return "expired"
         end
       end
@@ -1008,10 +1166,12 @@ local function PlanBuy(c)
   end
   local plan = { units = units, cost = cost }
   if units > 0 then
-    plan.target = Target(cost / units)
+    local reqM = ns.ReqMarkup(c.name, S.markup)
+    plan.target = math.max(c.band.target or 0, math.ceil((cost / units) * (1 + reqM / 100)))
     plan.deposit = Deposit(c.id, units)
-    -- counted as if one listing expires first: the step must still pay after losing a deposit
+    -- counted as if one listing expires first, AND gross profit must cover at least 3x deposit
     plan.profit = math.floor(units * plan.target * (1 - S.cut / 100)) - cost - plan.deposit
+    if plan.deposit > 0 and plan.profit < plan.deposit * 2 then plan.units, plan.profit = 0, 0 end
   end
   return plan
 end
@@ -1096,11 +1256,14 @@ end
 -- Buy every lot priced far enough under the wall that reposting 1c under the wall is at least
 -- the markup on each unit, within your gold and volume limits.
 local function WallPlan(id, listed, perDay, L)
+  local b = Band(id, time())
+  if not (b and b.fair and b.fair > 0) then return nil end   -- no historical anchor yet: don't trust a wall
   local W = WallPrice(L, listed)
   if not W or #L.tiers == 0 then return nil end
+  W = math.min(W, math.floor(b.fair * 2))                    -- cap absurd RMT / artificial walls at 2x fair median
   local resale = W - 1
-  local maxUnit = math.floor(resale / (1 + S.markup / 100))
-  if L.tiers[1].p > maxUnit then return nil end
+  local fairCap = math.floor(b.fair * 1.05)                  -- never buy above historical median + 5% (blocks fake walls)
+  if L.tiers[1].p > math.min(fairCap, math.floor(resale / (1 + S.markup / 100))) then return nil end
   local p = me.pos[id]
   local invested = p and p.cost * (p.units - p.sold) / p.units or 0
   local money, stock = GetMoney(), StockHeld()
@@ -1110,7 +1273,10 @@ local function WallPlan(id, listed, perDay, L)
   -- those are the ones that sat unsold overnight.
   if (perDay or 0) <= 0 then return nil end
   local name = ItemName(id) or ""
-  if PoorRecord(name) then return nil end
+  if PoorRecord(name, id) then return nil end
+  local reqM = ns.ReqMarkup(name, S.markup)
+  local maxUnit = math.min(fairCap, math.floor(resale / (1 + reqM / 100)))
+  if L.tiers[1].p > maxUnit then return nil end
   local cap = RecordCap(name, id, math.floor(perDay * S.yoloHours / 24 * S.volShare / 100) - OpenUnits(id))
   local units, cost = 0, 0
   for _, t in ipairs(L.tiers) do
@@ -1120,8 +1286,9 @@ local function WallPlan(id, listed, perDay, L)
     units, cost = units + take, cost + take * t.p
   end
   if units <= 0 then return nil end
-  local profit = math.floor(units * resale * (1 - S.cut / 100)) - cost - Deposit(id, units)
-  if profit < S.minProfit * 100 then return nil end
+  local dep = Deposit(id, units)
+  local profit = math.floor(units * resale * (1 - S.cut / 100)) - cost - dep
+  if profit < S.minProfit * 100 or (dep > 0 and profit < dep * 2) then return nil end
   return { units = units, cost = cost, target = resale, yoloTarget = resale, wall = W, profit = profit }
 end
 
@@ -1151,30 +1318,17 @@ end
 -- (its flip was closed, or more came back than was expected). Found by name, since that is
 -- what the ledger keeps. Returns { { id, name, qty, cost (each, 0 if unknown) }, ... }.
 local function Leftovers()
-  local out, CC = {}, C_Container
-  if not (me and me.boughtNames and CC and CC.GetContainerItemInfo) then return out end
-  local byId = {}
-  for bag = 0, LastBag() do
-    for slot = 1, (CC.GetContainerNumSlots(bag) or 0) do
-      local info = CC.GetContainerItemInfo(bag, slot)
-      if info and info.itemID and not info.isBound then
-        local name = info.itemName or ItemName(info.itemID)
-        if name and me.boughtNames[name] then
-          local e = byId[info.itemID]
-          if not e then
-            e = { id = info.itemID, name = name, qty = 0, cost = me.boughtNames[name] }
-            byId[info.itemID] = e
-          end
-          e.qty = e.qty + (info.stackCount or 1)
-        end
-      end
+  local out = {}
+  if not (me and me.boughtNames and C_Container and C_Container.GetContainerItemInfo) then return out end
+  BagCount(0)                                     -- ensure ns.bagCache is populated
+  for id, total in pairs(ns.bagCache or {}) do
+    local name = ItemName(id)
+    if name and me.boughtNames[name] then
+      local pos = me.pos[id]
+      local covered = pos and (pos.units - pos.sold) or 0
+      local extra = total - covered
+      if extra > 0 then out[#out + 1] = { id = id, name = name, qty = extra, cost = me.boughtNames[name] } end
     end
-  end
-  for id, e in pairs(byId) do
-    local pos = me.pos[id]
-    local covered = pos and (pos.units - pos.sold) or 0   -- units an open flip already accounts for
-    e.qty = e.qty - covered
-    if e.qty > 0 then out[#out + 1] = e end
   end
   return out
 end
@@ -1193,7 +1347,10 @@ function ns.StackSize(id, v)
   local get = (C_Item and C_Item.GetItemInfo) or GetItemInfo
   local stack = get and select(8, get(id))
   if stack and stack > 0 then return stack end
-  return math.max(20, v and v.stack or 1)         -- not loaded yet: a cautious guess
+  -- not loaded yet: a cautious guess. Small, so a run is never planned bigger than the bags
+  -- hold (20 planned more than fitted for goods stacking by 1 or 5); the item is loading and
+  -- the next pass has its real stack size.
+  return math.max(1, v and v.stack or 1)
 end
 
 -- Seconds the vendor button needs for a quantity: one purchase about every 0.4 s, each giving
@@ -1210,11 +1367,28 @@ function ns.FreeSlots(id)
   if not (CC and CC.GetContainerNumFreeSlots) then return 999 end
   local famOf = (C_Item and C_Item.GetItemFamily) or GetItemFamily
   local fam = id and famOf and famOf(id) or 0
+  local isReagent = false
+  if id then
+    if GetInfo and select(17, GetInfo(id)) == true then isReagent = true
+    else
+      local getInst = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+      if getInst then
+        local ok, _, _, _, _, _, classID = pcall(getInst, id)
+        if ok and classID == 7 then isReagent = true end
+      end
+    end
+  end
+  local normalLast = NUM_BAG_SLOTS or 4
   local free = 0
-  for bag = 0, (NUM_BAG_SLOTS or 4) do
+  for bag = 0, LastBag() do
     local n, bagFam = CC.GetContainerNumFreeSlots(bag)
-    if n and n > 0 and (not bagFam or bagFam == 0
-      or (fam and fam > 0 and bit and bit.band(fam, bagFam) ~= 0)) then free = free + n end
+    if n and n > 0 then
+      if bag > normalLast then
+        if isReagent then free = free + n end       -- reagent bag (bag 5) only holds crafting reagents
+      elseif not bagFam or bagFam == 0 or (fam and fam > 0 and bit and bit.band(fam, bagFam) ~= 0) then
+        free = free + n
+      end
+    end
   end
   return free
 end
@@ -1259,22 +1433,29 @@ local function NpcPlan(id, name, v, L)
   budget = math.min(budget - goldTaken, money - goldTaken)
   local stackSize = ns.StackSize(id, v)
   local room = ns.FreeSlots(id) - slotsTaken - 1
-  local qty = RecordCap(name, id, math.floor(perDay * S.sellHours / 24 * S.volShare / 100) - OpenUnits(id, true))
+  local qty = RecordCap(name, id, math.floor(perDay * S.sellHours / 24 * S.volShare / 100) - OpenUnits(id, true), true)
   qty = math.min(qty, math.floor(budget / v.p), room * stackSize)
   local stack, cutK = math.max(1, v.stack or 1), 1 - S.cut / 100
-  local need = v.p * (1 + S.npcMargin / 100) / cutK
+  local need = v.p * (1 + ns.ReqMarkup(name, S.npcMargin) / 100) / cutK
   for _ = 1, 8 do
     qty = qty - qty % stack                       -- vendors sell in fixed bundles
     if qty < stack or qty <= 0 then return nil end
     local price, ahead, demand = SellPlan(id, qty, L)
+    -- Cap isolated outlier spikes (e.g. a 20s ink listed once at 2g31s) against historical median
+    if price and b and b.fair and b.fair > 0 then
+      price = math.min(price, math.max(math.ceil(need * 1.15), math.floor(b.fair * 2.5)))
+    end
     if price and price >= need then
-      local cost = qty * v.p
-      local profit = math.floor(qty * price * cutK) - cost - Deposit(id, qty)
-      if profit < S.minProfit * 100 then return nil end
-      local secs = ns.BuySecs(id, v, qty)
-      if profit * 60 / secs < S.npcPerMin * 100 then return nil end   -- too slow to buy for what it earns
-      return { units = qty, cost = cost, target = price, profit = profit, ahead = ahead, demand = demand,
-        slots = math.ceil(qty / stackSize), secs = secs }
+      local cost, dep = qty * v.p, Deposit(id, qty)
+      local profit = math.floor(qty * price * cutK) - cost - dep
+      if profit >= S.minProfit * 100 and (dep <= 0 or profit >= dep * 2) then
+        local secs = ns.BuySecs(id, v, qty)
+        if profit * 60 / secs < S.npcPerMin * 100 then return nil end   -- too slow to buy for what it earns
+        return { units = qty, cost = cost, target = price, profit = profit, ahead = ahead, demand = demand,
+          slots = math.ceil(qty / stackSize), secs = secs }
+      elseif profit < S.minProfit * 100 then
+        return nil
+      end
     end
     qty = math.floor(qty / 2)
   end
@@ -1321,15 +1502,17 @@ local function BuildSession(now, gt)
       local d = Dist(w.id, now)
       if d and not d.thin then
         sess.ready = sess.ready + 1
-        if w.price <= d.ceiling and not (d.priorLow and w.price < d.priorLow) and not StuckReason(w.id, now) then
+        local reqM = ns.ReqMarkup(w.name, S.markup)
+        local effCeil = math.floor(d.maxTarget / (1 + reqM / 100))
+        if w.price <= effCeil and not (d.priorLow and w.price < d.priorLow) and not StuckReason(w.id, now) then
           -- only goods with measured sales (at least half an hour of back-to-back scans);
           -- no estimate means no buy, not a guess from how much is listed
           local perDay = w.band and (w.band.volBuckets or 0) >= 12 and w.band.perDay or 0
-          local capU = perDay > 0 and not PoorRecord(w.name)
+          local capU = perDay > 0 and not PoorRecord(w.name, w.id)
             and RecordCap(w.name, w.id, math.floor(perDay * S.sellHours / 24 * S.volShare / 100) - OpenUnits(w.id)) or 0
           if capU > 0 then
-            local T = Target(w.price)
-            pool[#pool + 1] = { id = w.id, name = w.name, price = w.price, dist = d, capU = capU,
+            local T = math.ceil(w.price * (1 + reqM / 100))
+            pool[#pool + 1] = { id = w.id, name = w.name, price = w.price, dist = d, effCeil = effCeil, reqM = reqM, capU = capU,
               score = (T * (1 - cut) - w.price) / w.price * Above(d, T) }
           end
         end
@@ -1347,15 +1530,16 @@ local function BuildSession(now, gt)
     if L and gt - L.at <= 300 then
       local units, cost = 0, 0
       for _, t in ipairs(L.tiers) do
-        if t.p > c.dist.ceiling then break end
+        if t.p > (c.effCeil or c.dist.ceiling) then break end
         local take = math.min(t.q, c.capU - units, math.floor((lim - cost) / t.p))
         if take <= 0 then break end
         units, cost = units + take, cost + take * t.p
       end
       if units > 0 then
-        local target = Target(cost / units)
-        local profit = math.floor(units * target * (1 - cut)) - cost - Deposit(c.id, units)
-        if profit >= S.minProfit * 100 then
+        local target = math.ceil((cost / units) * (1 + (c.reqM or S.markup) / 100))
+        local dep = Deposit(c.id, units)
+        local profit = math.floor(units * target * (1 - cut)) - cost - dep
+        if profit >= S.minProfit * 100 and (dep <= 0 or profit >= dep * 2) then
           rows[#rows + 1] = { id = c.id, name = c.name, price = c.price,
             plan = { units = units, cost = cost, target = target, profit = profit, above = Above(c.dist, target) } }
           left = left - cost
@@ -1430,6 +1614,8 @@ local function Evaluate()
   for _, w in ipairs(watch) do
     local b = w.band
     if w.light == "green" then
+      local reqM = ns.ReqMarkup(w.name, S.markup)
+      local effCeil = b.ceiling and math.min(b.ceiling, math.floor((b.target or Target(b.ceiling)) / (1 + reqM / 100))) or nil
       local why
       if b.narrow then
         why = ("its whole range is under %d%% wide"):format(S.markup)
@@ -1437,22 +1623,22 @@ local function Evaluate()
         why = ("only %d of %d trips seen so far"):format(b.flushN, S.minEntries)
       elseif not b.ceiling then
         why = ("climbed %d%% only %d of %d times within %dh"):format(S.markup, b.flushHit, b.flushN, FlushH())
-      elseif w.price > b.ceiling then
-        why = ("proven buy level is %s or less"):format(Money(b.ceiling))
+      elseif w.price > effCeil then
+        why = ("buy level with risk margin (+%.0f%%) is %s or less"):format(reqM, Money(effCeil))
       elseif b.perDay <= 0 then
         why = "no sales seen yet"
       else
-        why = PoorRecord(w.name)
+        why = PoorRecord(w.name, w.id)
       end
       local hold = not why and (HoldReason(b, w.price) or StuckReason(w.id, now) or stats.hold) or nil
       w.why = why or (hold and ("holding: " .. hold)) or nil
       if not why then
         Signal(w, hold and "held" or "buy", now)
         if not hold then
-          local room = math.floor(b.perDay * S.volShare / 100) - OpenUnits(w.id)
+          local room = RecordCap(w.name, w.id, math.floor(b.perDay * S.volShare / 100) - OpenUnits(w.id))
           if room > 0 then
-            cands[#cands + 1] = { id = w.id, name = w.name, now = w.price, ceiling = b.ceiling, band = b,
-              score = w.price * (S.markup / 100) * room }
+            cands[#cands + 1] = { id = w.id, name = w.name, now = w.price, ceiling = effCeil, band = b,
+              score = w.price * (reqM / 100) * room }
           end
         end
       end
@@ -1541,10 +1727,14 @@ local function Evaluate()
       -- (a good whose last 2 hours sit well under its 24h middle is sliding: a cheap lot there
       -- is the price falling, not a bargain)
       local sliding = w.band and w.band.med and w.band.recent and w.band.recent < w.band.med * (1 - S.trendDropPct / 100)
-      if not w.savedAt and not sliding and not StuckReason(w.id, now) then
+      if not w.savedAt and not sliding and not StuckReason(w.id, now) and not PoorRecord(w.name, w.id) then
         local k, L = walls[w.id], ladders[w.id]
-        if k and gt - k.at <= 900 then
-          if w.price <= math.floor((k.w - 1) / (1 + S.markup / 100)) then
+        local fair = w.band and w.band.fair
+        if k and gt - k.at <= 900 and fair and fair > 0 then
+          local reqM = ns.ReqMarkup(w.name, S.markup)
+          local effW = math.min(k.w, math.floor(fair * 2))
+          local maxBuy = math.min(math.floor(fair * 1.05), math.floor((effW - 1) / (1 + reqM / 100)))
+          if w.price <= maxBuy then
             local read = L and gt - L.at <= 120
             local sold = w.band and (w.band.volBuckets or 0) >= 12 and w.band.perDay or 0
             local plan = read and WallPlan(w.id, w.listed, sold, L) or nil
@@ -1578,11 +1768,12 @@ local function Evaluate()
     local cutK = 1 - S.cut / 100
     for id, v in pairs(V) do
       local m = market[id]
-      if not v.limited and v.map == ns.HomeMap() and m and now - m.at < 180 and m.min * cutK >= v.p * (1 + S.npcMargin / 100) then
-        local name = ItemName(id) or v.name
+      local name = ItemName(id) or v.name
+      local reqNpc = name and ns.ReqMarkup(name, S.npcMargin) or S.npcMargin
+      if not v.limited and v.map == ns.HomeMap() and m and now - m.at < 180 and m.min * cutK >= v.p * (1 + reqNpc / 100) then
         -- never a second helping: while units of this good from an earlier buy are still unsold
         -- (listed, in the mail or in your bags), it isn't offered again
-        if name and not PoorRecord(name) and not StuckReason(id, now) and (OpenUnits(id, true) <= 0 or npcArm[id]) then
+        if name and not PoorRecord(name, id) and not StuckReason(id, now) and (OpenUnits(id, true) < 1e8 or npcArm[id]) then
           local L = ladders[id]
           local run = { id = id, name = name, v = v, now = m.min }
           if L and gt - L.at <= 300 then run.plan = NpcPlan(id, name, v, L) end
@@ -1627,7 +1818,7 @@ function ns.Steps()
   local cut = S.cut / 100
   for id, p in pairs(me.pos) do
     local open, bags, o = p.units - p.sold, BagCount(id), owned[id]
-    local listed, pend = o and o.listed or 0, o and o.pending or 0
+    local listed, pend = o and o.listed or 0, (ns.EffPending(id, p))
     local avg = p.cost / p.units
     -- (not "open - listed": the auction list is only as fresh as your last visit, and units
     -- that expired and came back were still counted as listed, so they got no step)
@@ -1639,40 +1830,108 @@ function ns.Steps()
       -- what that means for you - REPOST (still a profit), EXIT (a loss inside your limit),
       -- EXIT AT A LOSS (beyond it) - but it is always given: stock that came back has to go.
       local target, even = p.target or Target(avg), math.ceil(avg / (1 - cut))
-      local price, label, note, button = target, "|cffffd100POST|r", "", "Post"
+      local postQty, sliceHold = canPost, false
+      local price, label, note, button, locked, rowOrder = target, "|cffffd100POST|r", "", "Post", false, 1
+      local gt = GetTime()
       local L = ladders[id]
-      if L and GetTime() - L.at > 300 then L = nil end
+      if L and gt - L.at > 300 then L = nil end
       local back = (p.posts or 0) >= 1
+      local unanswered = noRead[id] and gt - noRead[id] < 120
       local liq, ahead, demand, hours
       if L then liq, ahead, demand, hours = SellPlan(id, canPost, L) end
+      -- Demand slicing on meaningful-deposit goods: never pay deposit up front on units beyond
+      -- what the market absorbs in one listing window; keep the rest parked in your bags for free.
       if liq then
-        local floor = math.ceil(avg * (1 - S.exitLossPct / 100) / (1 - cut))
-        local how
-        if demand <= 0 then how = "no sales measured for it yet: front of the queue, 1c under the cheapest"
-        elseif demand < canPost then how = ("more than sells in %dh (about %d): front of the queue, expect part of it back"):format(hours, demand)
-        else how = ("priced to sell within %dh: %d ahead of you, about %d bought in that time"):format(hours, ahead, demand) end
-        if liq >= target then
-          price, note = liq, "  -  the market is above your plan  -  " .. how
-        elseif back and liq >= even then
-          price, label, note = liq, "|cffffd100REPOST|r", "  -  " .. how
-        elseif back and liq >= floor then
-          price, label, note = liq, "|cffff9933EXIT|r", "  -  " .. how
-        elseif back then
-          -- under your loss limit, but it has to go: the price that sells, with the loss shown
-          price, label, note = liq, "|cffff6060EXIT AT A LOSS|r", "  -  " .. how
+        local fullDep = Deposit(id, canPost)
+        if fullDep >= 500 and fullDep >= canPost * liq * 0.02 then
+          local sliceCap = (demand and demand > 0 and demand < canPost) and math.max(5, math.ceil(demand))
+            or ((not demand or demand <= 0) and canPost > 20 and math.max(10, math.ceil(canPost / 4))) or nil
+          if sliceCap and sliceCap < canPost then
+            if listed >= math.max(1, math.floor(sliceCap * 0.5)) then
+              sliceHold = true                    -- an active slice is already up on the AH: wait for it
+            else
+              postQty = math.min(canPost, math.max(1, sliceCap - listed))
+              liq, ahead, demand, hours = SellPlan(id, postQty, L)
+            end
+          end
         end
-        -- if a vendor pays more than the auction would leave you, say so
-        local vp = VendorPrice(id)
-        if vp and vp > price * (1 - cut) then note = ("  -  a vendor pays more: %s each"):format(Money(vp)) end
-      elseif back then
-        note = "  -  came back unsold: reading the market for a price..."
       end
-      local result = canPost * (price * (1 - cut) - avg)
-      out[#out + 1] = { kind = "post", id = id, name = p.name, qty = canPost, price = price, order = 1,
-        title = ("%s  %d x %s at %s each"):format(label, canPost, p.name, Money(price)),
-        sub = ("paid %s each  -  %s when sold %s  -  deposit %s%s"):format(Money(avg),
-          result >= 0 and "profit" or "|cffff6060loss|r", Money(math.abs(result)), Money(Deposit(id, canPost)), note),
-        button = (posting and posting.id == id) and "Posting..." or button }
+      if not sliceHold then
+        if liq then
+          local floor = math.ceil(avg * (1 - S.exitLossPct / 100) / (1 - cut))
+          local how
+          if demand <= 0 then how = "no sales measured for it yet: front of the queue, 1c under the cheapest"
+          elseif demand < postQty then how = ("more than sells in %dh (about %d): front of the queue, expect part of it back"):format(hours, demand)
+          else how = ("priced to sell within %dh: %d ahead of you, about %d bought in that time"):format(hours, ahead, demand) end
+          if postQty < canPost then
+            how = ("slice %d of %d to save deposits (%d kept free in bags)  -  %s"):format(postQty, canPost, canPost - postQty, how)
+          end
+          if liq >= target then
+            price, note = liq, "  -  the market is above your plan  -  " .. how
+          elseif not back and p.kind == "npc" and liq >= even then
+            -- Unlimited NPC-sold good: if a competitor posted lower while you walked to the vendor,
+            -- undercut on the very first post (as long as it stays profitable) instead of expiring above them.
+            price, p.target = liq, liq
+            label = "|cffffd100POST|r"
+            note = "  -  adjusted to live market after vendor walk  -  " .. how
+          elseif back and liq >= even then
+            price, label, note = liq, "|cffffd100REPOST|r", "  -  " .. how
+          elseif back and liq >= floor then
+            price, label, note = liq, "|cffff9933EXIT|r", "  -  " .. how
+          elseif back then
+            -- under your loss limit, but it has to go: the price that sells, with the loss shown
+            price, label, note = liq, "|cffff6060EXIT AT A LOSS|r", "  -  " .. how
+          end
+        elseif not ahOpen then
+          locked, button = true, "Open AH"
+          if back then label = "|cff999999REPOST|r" end
+          note = "  -  open the auction house so QuickFlip can check the live price first"
+        elseif not unanswered then
+          locked, button = true, "Reading..."
+          if back then label = "|cff999999REPOST|r" end
+          QueueSearch(id, true, true)
+          note = back and "  -  came back unsold: reading live market price (button unlocks when ready)..."
+            or "  -  checking live market price before posting (unlocks in a few seconds)..."
+        elseif back then
+          note = "  -  no active listings found on the AH: using your target price"
+        end
+        local dep = Deposit(id, postQty)
+        local vp = VendorPrice(id) or 0
+        local netEach = price * (1 - cut)
+        local unitDep = postQty > 0 and (dep / postQty) or 0
+        local sunkDep = math.max(0, (p.depPaid or 0) - (p.depBack or 0))
+        -- Stop-Bleed circuit breaker: lock ruinous reposts when vendor cash beats risk-adjusted AH,
+        -- or when deposits eat a huge chunk of the remaining value after repeated failures.
+        if not locked and (liq or unanswered) then
+          local vendorBetter = vp > 0 and (netEach <= vp or ((p.posts or 0) >= 2 and netEach - unitDep * 1.5 <= vp))
+          local depBleed = (p.posts or 0) >= 2 and dep >= 100 and netEach > 0
+            and (dep >= postQty * netEach * 0.22 or (sunkDep + dep >= open * netEach * 0.40 and dep >= postQty * netEach * 0.10))
+          if vendorBetter or depBleed then
+            locked, button, rowOrder = true, vp > 0 and "Vendor" or "Hold", 1.8
+            label = "|cffff4040STOP BLEED|r"
+            note = vp > 0
+              and ("  -  stop reposting! Sell to any NPC vendor for %s (%s each, auto-booked) or /qf drop %d"):format(Money(canPost * vp), Money(vp), id)
+              or ("  -  deposit (%s) is bleeding this lot dry (%s already paid): /qf drop %d to hold manually"):format(Money(dep), Money(sunkDep), id)
+          elseif vp > 0 and vp > netEach then
+            note = ("  -  a vendor pays more: %s each"):format(Money(vp))
+          end
+        end
+        local depWarn = (not locked and dep > 0 and postQty * price > 0 and dep >= postQty * price * 0.15) and " |cffff6060(heavy deposit!)|r" or ""
+        local result = postQty * (netEach - avg)
+        local rowTitle
+        if label:find("STOP BLEED") then
+          rowTitle = ("%s  %d x %s  (AH %s vs deposit %s)"):format(label, canPost, p.name, Money(price), Money(dep))
+        elseif locked then
+          rowTitle = ("%s  %d x %s  |cff999999(analyzing market...)|r"):format(label, postQty, p.name)
+        else
+          rowTitle = ("%s  %d x %s at %s each"):format(label, postQty, p.name, Money(price))
+        end
+        out[#out + 1] = { kind = "post", id = id, name = p.name, qty = postQty, price = price, order = rowOrder, locked = locked,
+          title = rowTitle,
+          sub = ("paid %s each  -  %s when sold %s  -  deposit %s%s%s"):format(Money(avg),
+            result >= 0 and "profit" or "|cffff6060loss|r", Money(math.abs(result)), Money(dep), depWarn, note),
+          button = (posting and posting.id == id) and "Posting..." or button }
+      end
     end
     local missing, exact = InMail(id, open, listed, pend, bags)
     if missing > 0 and exact then
@@ -1782,22 +2041,41 @@ function ns.Steps()
     local liq, ahead, demand, hours
     if L then liq, ahead, demand, hours = SellPlan(e.id, e.qty, L) end
     if liq then
-      local result = e.qty * (liq * (1 - cut) - e.cost)
-      local vp = VendorPrice(e.id)
-      out[#out + 1] = { kind = "post", id = e.id, name = e.name, qty = e.qty, price = liq, order = 1.2, leftover = e,
-        title = ("|cffffd100SELL|r  %d x %s at %s each"):format(e.qty, e.name, Money(liq)),
-        sub = ("%s  -  %s%s"):format(
-          e.cost > 0 and ("bought at %s each: %s %s"):format(Money(e.cost), result >= 0 and "profit" or "|cffff6060loss|r", Money(math.abs(result)))
-            or "left in your bags from an earlier flip",
-          (demand <= 0 and "no sales measured: 1c under the cheapest")
-            or (demand < e.qty and ("more than sells in %dh (about %d): front of the queue"):format(hours, demand))
-            or ("priced to sell within %dh: %d ahead of you, about %d bought in that time"):format(hours, ahead, demand),
-          vp and vp > liq * (1 - cut) and ("  -  a vendor pays more: %s each"):format(Money(vp)) or ""),
+      local netEach = liq * (1 - cut)
+      local dep = Deposit(e.id, e.qty)
+      local vp = VendorPrice(e.id) or 0
+      local bleed = (vp > 0 and netEach - (dep / math.max(1, e.qty)) <= vp)
+        or (dep >= 100 and netEach > 0 and dep >= e.qty * netEach * 0.25)
+      if bleed then
+        out[#out + 1] = { kind = "post", id = e.id, name = e.name, qty = e.qty, price = liq, order = 1.85, locked = true,
+          title = ("|cffff4040STOP BLEED|r  %d x %s  (AH %s vs deposit %s)"):format(e.qty, e.name, Money(liq), Money(dep)),
+          sub = vp > 0 and ("leftover worth %s at any NPC vendor (%s each) - safer than paying %s deposit"):format(Money(e.qty * vp), Money(vp), Money(dep))
+            or ("leftover deposit (%s) is too high for its %s value: sell to a vendor instead"):format(Money(dep), Money(e.qty * liq)),
+          button = "Vendor" }
+      else
+        local result = e.qty * (netEach - e.cost)
+        out[#out + 1] = { kind = "post", id = e.id, name = e.name, qty = e.qty, price = liq, order = 1.2, leftover = e,
+          title = ("|cffffd100SELL|r  %d x %s at %s each"):format(e.qty, e.name, Money(liq)),
+          sub = ("%s  -  %s"):format(
+            e.cost > 0 and ("bought at %s each: %s %s"):format(Money(e.cost), result >= 0 and "profit" or "|cffff6060loss|r", Money(math.abs(result)))
+              or "left in your bags from an earlier flip",
+            (demand <= 0 and "no sales measured: 1c under the cheapest")
+              or (demand < e.qty and ("more than sells in %dh (about %d): front of the queue"):format(hours, demand))
+              or ("priced to sell within %dh: %d ahead of you, about %d bought in that time"):format(hours, ahead, demand)),
+          button = (posting and posting.id == e.id) and "Posting..." or "Post" }
+      end
+    elseif ahOpen and noRead[e.id] and GetTime() - noRead[e.id] < 120 and e.cost > 0 then
+      local fallbackP = Target(e.cost)
+      out[#out + 1] = { kind = "post", id = e.id, name = e.name, qty = e.qty, price = fallbackP, order = 1.2, leftover = e,
+        title = ("|cffffd100SELL|r  %d x %s at %s each"):format(e.qty, e.name, Money(fallbackP)),
+        sub = ("bought at %s each  -  no active listings found on the AH: using paid + %d%%"):format(Money(e.cost), S.markup),
         button = (posting and posting.id == e.id) and "Posting..." or "Post" }
     else
-      out[#out + 1] = { kind = "info", id = e.id, order = 1.2,
-        title = ("|cffffd100SELL|r  %d x %s"):format(e.qty, e.name),
-        sub = ahOpen and "left from an earlier flip: reading the market for a price..." or "left from an earlier flip: open the auction house for a price" }
+      if ahOpen and not (noRead[e.id] and GetTime() - noRead[e.id] < 120) then QueueSearch(e.id, true, true) end
+      out[#out + 1] = { kind = "post", id = e.id, name = e.name, qty = e.qty, order = 1.2, locked = true,
+        title = ("|cff999999SELL|r  %d x %s  |cff999999(analyzing market...)|r"):format(e.qty, e.name),
+        sub = ahOpen and "left from an earlier flip: reading live market price (button unlocks when ready)..." or "left from an earlier flip: open the auction house for a price",
+        button = ahOpen and "Reading..." or "Open AH" }
     end
   end
   -- a buy whose average price reaches what a vendor charges for the good is not offered
@@ -1811,8 +2089,11 @@ function ns.Steps()
   end
   for _, row in ipairs(out) do
     if row.kind == "buy" and row.cand and row.cand.name and not row.vendor then
-      local score, r = GoodScore(row.cand.name)
-      row.sub = ("%s  -  %s"):format(row.sub, r and ("record %d (%d of %d listed units sold)"):format(score, r.sold, r.posted) or "no record yet")
+      local prof = ns.GoodProfile(row.cand.name, row.id)
+      local r = prof.r
+      local tag = prof.tier == "boost" and "boost 130%" or (prof.tier == "probe" and ("probe %d%%"):format(math.floor(prof.sizeMult * 100 + 0.5))
+        or (prof.extraPct > 0 and ("+%0.0f%% risk margin"):format(prof.extraPct) or prof.tier))
+      row.sub = ("%s  -  %s"):format(row.sub, r and ("score %d [%s] (%d/%d sold)"):format(prof.score, tag, r.sold, r.posted) or ("new [%s]"):format(tag))
     end
   end
   -- just logged in: neither the mailbox nor your auctions have been read, so where your
@@ -1999,9 +2280,10 @@ function ns.Positions()
   if not me then return out end
   for id, p in pairs(me.pos) do
     local o, m = owned[id], market[id]
+    local pend, pendG = ns.EffPending(id, p)
     out[#out + 1] = { id = id, name = p.name, open = p.units - p.sold, units = p.units, avg = p.cost / p.units,
       target = p.target, listed = o and o.listed or 0, bags = BagCount(id), now = m and m.min, at = p.at,
-      pending = o and o.pending or 0, pendingGold = o and o.pendingGold or 0 }
+      pending = pend, pendingGold = pendG }
   end
   table.sort(out, function(a, b) return a.at > b.at end)
   return out
@@ -2024,7 +2306,8 @@ function ns.Summary()
   -- gives them back, an expiry loses them.
   local proj, goods = 0, 0
   for id, p in pairs(me.pos) do
-    local open = p.units - p.sold
+    local pend = ns.EffPending(id, p)
+    local open = math.max(0, (p.units - p.sold) - pend)
     if open > 0 then
       local cost = p.cost * open / p.units
       stock, goods = stock + cost, goods + 1
@@ -2039,9 +2322,9 @@ end
 function ns.Pending()
   local units, gold = 0, 0
   if not me then return units, gold end
-  for id in pairs(me.pos) do
-    local o = owned[id]
-    if o then units, gold = units + (o.pending or 0), gold + (o.pendingGold or 0) end
+  for id, p in pairs(me.pos) do
+    local u, g = ns.EffPending(id, p)
+    units, gold = units + u, gold + g
   end
   return units, gold
 end
@@ -2742,6 +3025,7 @@ end
 local function RecordNpcBuy(id, qty)
   local v, a = V[id], npcArm[id]
   if not (v and a) then return end
+  ns.RolloverPos(id)
   local each = herePrice[id] or v.p
   local name, cost = ItemName(id) or v.name or ("item " .. id), qty * each
   local p = me.pos[id]
@@ -2988,6 +3272,7 @@ end
 
 function ns.Post(row)
   if not ahOpen then Print("Open the auction house first.") return end
+  if row.locked then Print("Wait a moment: QuickFlip is still reading the live market price for " .. (row.name or "this item") .. ".") return end
   if posting then return end
   local bag, slot = FindInBags(row.id)
   if not bag then Print("Couldn't find " .. row.name .. " in your bags.") return end
@@ -3003,15 +3288,10 @@ function ns.Post(row)
   if qty < row.qty then
     Print(("%s: only %d of %d are in your bags, so this posts %d. Collect the rest from the mailbox and post again."):format(row.name, qty, row.qty, qty))
   end
-  if row.leftover and not me.pos[row.id] then
-    me.pos[row.id] = { name = row.name, units = qty, cost = qty * (row.leftover.cost or 0), sold = 0, proceeds = 0,
-      depPaid = 0, depBack = 0, at = time(), last = time(), target = row.price, kind = "leftover" }
-  elseif row.leftover then
-    local pos = me.pos[row.id]
-    pos.units, pos.cost = pos.units + qty, pos.cost + qty * (row.leftover.cost or 0)
-  end
+  -- (a leftover becomes a tracked position only once the game confirms the post: see
+  -- OnAuctionCreated. Created here, a cancelled or refused post left phantom stock behind.)
   posting = { id = row.id, name = row.name, qty = qty, price = row.price, dur = ListDur(), at = GetTime(),
-    loc = loc, dep = Deposit(row.id, qty) }
+    loc = loc, dep = Deposit(row.id, qty), leftover = row.leftover and (row.leftover.cost or 0) or nil }
   StaticPopup_Show("QUICKFLIP_POST", ("%d x %s at %s each"):format(qty, row.name, Money(row.price)),
     ("%dh, deposit %s"):format(DUR_HOURS[posting.dur] or 2, Money(posting.dep)))
   Refresh()
@@ -3044,7 +3324,7 @@ local function OnAuctionCreated()
       pos.depPaid = pos.depPaid + dep
       pos.posts, pos.firstPost, pos.lastPost = (pos.posts or 0) + 1, pos.firstPost or time(), time()
       pos.lastPrice = mp.price
-      RecPost(pos.name, mp.qty, mp.dur)
+      RecPost(pos.name, mp.qty, mp.dur, dep, mp.price)
       Ledger("post", pos.name, mp.qty, -dep, -dep, mp.price)
       wantOwned = true
       Refresh()
@@ -3052,14 +3332,27 @@ local function OnAuctionCreated()
     return
   end
   posting = nil
+  -- a leftover from your bags, now really on the market: tracked from here on
+  if p.leftover then
+    local lp = me.pos[p.id]
+    if not lp then
+      me.pos[p.id] = { name = p.name, units = p.qty, cost = p.qty * p.leftover, sold = 0, proceeds = 0,
+        depPaid = 0, depBack = 0, at = time(), last = time(), target = p.price, kind = "leftover" }
+    else
+      lp.units, lp.cost = lp.units + p.qty, lp.cost + p.qty * p.leftover
+    end
+  end
   local pos = me.pos[p.id]
   if pos then
     pos.depPaid = pos.depPaid + p.dep
     pos.posts, pos.firstPost, pos.lastPost = (pos.posts or 0) + 1, pos.firstPost or time(), time()
     pos.lastPrice = p.price
-    RecPost(p.name, p.qty, p.dur)
+    RecPost(p.name, p.qty, p.dur, p.dep, p.price)
   end
   Ledger("post", p.name, p.qty, -p.dep, pos and -p.dep or nil, p.price)   -- every post, with its price and deposit
+  local o = owned[p.id]
+  if not o then o = { listed = 0, pending = 0 }; owned[p.id] = o end
+  o.listed = (o.listed or 0) + p.qty
   Print(("|cff33ff99Posted|r %d x %s at %s each for %dh."):format(p.qty, p.name, Money(p.price), DUR_HOURS[p.dur] or 2))
   wantOwned = true
   Refresh()
@@ -3115,11 +3408,22 @@ local function ReadOwned()
         -- exact figure is booked from the mailbox invoice when the payment arrives)
         -- (for a sold row this is already the total for the whole lot, not a price each:
         -- multiplying it by the quantity showed 310g for sales worth about 4g)
-        o.pendingGold = (o.pendingGold or 0) + (info.bidAmount or info.buyoutAmount or 0)
+        o.pendingGold = (o.pendingGold or 0) + math.floor((info.bidAmount or info.buyoutAmount or 0) * (1 - S.cut / 100) + 0.5)
       end
     end
   end
-  if complete then Guard("taking back wrong bookings", ns.UndoBooked) end
+  if complete then
+    me.pendingById = {}
+    for id, p in pairs(me.pos) do
+      local o = owned[id]
+      if o and (o.pending or 0) > 0 then
+        me.pendingById[id] = { qty = o.pending, gold = o.pendingGold or 0, soldBase = p.sold or 0 }
+      end
+    end
+    me.wealthRev = 2
+    Guard("taking back wrong bookings", ns.UndoBooked)
+    ns.SnapWealth()
+  end
 end
 
 ---------------------------------------------------------------- scanning (one request at a time)
@@ -3157,9 +3461,10 @@ local function Interesting(id, price, now)
   if (L and gt - L.at < 120) or (noRead[id] and gt - noRead[id] < 120) then return false end
   local b = Band(id, now)
   local hit = b and not b.thin and b.ceiling and price <= b.ceiling
-  if not hit and S.wall == 1 then
+  if not hit and S.wall == 1 and b and b.fair and b.fair > 0 then
     local k = walls[id]
-    hit = k and gt - k.at <= 900 and price <= math.floor((k.w - 1) / (1 + S.markup / 100))
+    local effW = k and math.min(k.w, math.floor(b.fair * 2))
+    hit = k and gt - k.at <= 900 and price <= math.min(math.floor(b.fair * 1.05), math.floor((effW - 1) / (1 + S.markup / 100)))
   end
   if not hit then return false end
   QueueSearch(id, true)
@@ -3615,11 +3920,13 @@ function ns.StatsRows()
   local stock, goods, listed, listedValue, bags, mail, oldest = 0, 0, 0, 0, 0, 0, nil
   for id, p in pairs(me.pos) do
     local open, o = p.units - p.sold, owned[id]
-    local l, pend, b = o and o.listed or 0, o and o.pending or 0, math.min(BagCount(id), p.units - p.sold)
-    goods, stock = goods + 1, stock + p.cost * open / p.units
+    local pend = ns.EffPending(id, p)
+    local unsold = math.max(0, open - pend)
+    local l, b = o and o.listed or 0, math.min(BagCount(id), unsold)
+    if unsold > 0 then goods, stock = goods + 1, stock + p.cost * unsold / p.units end
     listed, listedValue, bags = listed + l, listedValue + l * (p.target or 0), bags + b
     mail = mail + (InMail(id, open, l, pend, b))
-    if not oldest or p.at < oldest then oldest = p.at end
+    if unsold > 0 and (not oldest or p.at < oldest) then oldest = p.at end
   end
   local pendUnits, pendGold = ns.Pending()
   add(("|cffffd100NOW|r  cash %s  -  stock %s in %d goods  -  awaiting payment about %s"):format(
@@ -3719,11 +4026,13 @@ function ns.StatsRows()
   -- the track record of every good you have posted
   for _, e in ipairs(ns.Records()) do
     local r = e.r
-    add(("|cffffd100%d|r  %s"):format(e.score, e.name),
-      ("%d listed in %d posts, %d sold (%d%%)  -  the market took ~%d per %dh  -  %s  -  %s on what sold  -  %d came back"):format(
-        r.posted, r.posts + 0.5, r.sold, r.posted > 0 and math.floor(r.sold / r.posted * 100 + 0.5) or 0,
-        e.perWindow, S.sellHours, e.hours and ("typically %.1fh to sell"):format(e.hours) or "time to sell unknown",
-        signed(r.profit), r.expired + 0.5))
+    local extra = e.extraPct and e.extraPct > 0 and ("  -  +%.0f%% margin"):format(e.extraPct) or ""
+    local cool = e.coolHours and ("  -  |cffff9933cooldown %.1fh|r"):format(e.coolHours) or ""
+    add(("|cffffd100%d|r  %s  |cff999999[%s %d%%]|r"):format(e.score, e.name, (e.tier or "cruise"):upper(), math.floor((e.sizeMult or 1) * 100 + 0.5)),
+      ("%d listed in %d posts, %d sold (%d%%)  -  ~%d per %dh  -  %s  -  %s (lost dep %s)  -  %d exp%s%s"):format(
+        r.posted, (r.rawPosts or r.posts) + 0.5, r.sold, r.posted > 0 and math.floor(r.sold / r.posted * 100 + 0.5) or 0,
+        e.perWindow, S.sellHours, e.hours and ("%.1fh to sell"):format(e.hours) or "speed ?",
+        signed((r.profit or 0) - (r.depLost or 0)), Money(r.depLost or 0), (r.rawExp or r.expired) + 0.5, extra, cool))
   end
 
   -- the scanner, this session
@@ -3763,15 +4072,104 @@ function ns.CPS()
   return "|cff999999" .. text .. "|r"
 end
 
+function ns.SnapWealth()
+  if not (me and GetMoney) then return end
+  if me.pendingById then
+    for id in pairs(me.pendingById) do
+      if not me.pos[id] or ns.EffPending(id, me.pos[id]) <= 0 then
+        me.pendingById[id] = nil
+        if owned[id] then owned[id].pending, owned[id].pendingGold = 0, 0 end
+      end
+    end
+  end
+  local now = time()
+  local cash = GetMoney() or 0
+  local _, pend = ns.Pending()
+  local stock = math.floor(StockHeld() + 0.5)
+  me.cash, me.pendingGold, me.cashAt = cash, pend or 0, now
+  me.wealth = me.wealth or {}
+  local w = me.wealth
+  local last = w[#w]
+  if not last or now - (last[1] or 0) >= 1800 then
+    w[#w + 1] = { now, cash, stock, pend or 0 }
+    while #w > 720 do table.remove(w, 1) end
+  else
+    last[2], last[3], last[4] = cash, stock, pend or 0
+  end
+end
+
 function ns.SettingsChanged()
   if ns.faction then pcall(SeedVendors, ns.faction) end
   wipe(bands)
   wipe(dists)
+  -- (positions priced from a plan of their own - wall, NPC run, leftover - keep their price:
+  -- resetting them to paid + markup posted NPC goods far under what their run planned)
   for _, p in pairs(me.pos) do
-    if not (p.yolo or p.wall) then p.target = Target(p.cost / p.units) end
+    if not (p.yolo or p.wall or p.kind == "npc" or p.kind == "leftover") then p.target = Target(p.cost / p.units) end
   end
   Evaluate()
   Refresh()
+end
+
+function ns.Ban(query)
+  if not me or not query or query == "" then return end
+  me.bans = me.bans or {}
+  local id = tonumber(query)
+  if id then
+    local name = ItemName(id) or (V and V[id] and V[id].name) or ("item " .. id)
+    me.bans[id] = name
+    if name and not name:find("^item ") then me.bans[name:lower()] = name end
+    Print(("|cffff6060Banned|r [%d] %s from future buys. Use /qf unban %d to allow it again."):format(id, name, id))
+  else
+    local key = query:lower()
+    local matchName = query
+    for pid, p in pairs(me.pos) do
+      if p.name and p.name:lower() == key then me.bans[pid], matchName = p.name, p.name end
+    end
+    for rname in pairs(me.rec or {}) do
+      if rname:lower() == key then matchName = rname end
+    end
+    me.bans[key] = matchName
+    Print(("|cffff6060Banned|r %s from future buys. Use /qf unban %s to allow it again."):format(matchName, matchName))
+  end
+  Evaluate()
+  Refresh()
+end
+
+function ns.Unban(query)
+  if not (me and me.bans) or not query or query == "" then return end
+  local id, key, removed = tonumber(query), query:lower(), nil
+  if id and me.bans[id] then
+    local name = tostring(me.bans[id])
+    me.bans[id], me.bans[name:lower()], removed = nil, nil, name
+  end
+  for k, v in pairs(me.bans) do
+    local s = tostring(v):lower()
+    if k == key or s == key or s:find(key, 1, true) then
+      me.bans[k], removed = nil, tostring(v)
+    end
+  end
+  if removed then
+    Print(("|cff33ff99Unbanned|r %s: eligible for buys again."):format(removed))
+    Evaluate()
+    Refresh()
+  else
+    Print(("Nothing banned matches \"%s\". See /qf bans."):format(query))
+  end
+end
+
+function ns.Bans()
+  local out, seen = {}, {}
+  if not (me and me.bans) then return out end
+  for k, v in pairs(me.bans) do
+    local label = tostring(v)
+    if not seen[label:lower()] then
+      seen[label:lower()] = true
+      out[#out + 1] = type(k) == "number" and ("[%d] %s"):format(k, label) or label
+    end
+  end
+  table.sort(out)
+  return out
 end
 
 ---------------------------------------------------------------- events
@@ -3824,6 +4222,8 @@ local function OnEvent(event, ...)
     me.pos, me.closed, me.ledger, me.seen = me.pos or {}, me.closed or {}, me.ledger or {}, me.seen or {}
     me.signals = me.signals or {}
     me.vendor = me.vendor or {}
+    me.bans = me.bans or {}
+    me.pendingById = me.pendingById or {}
     me.npcArm = me.npcArm or {}
     npcArm = me.npcArm
     C_Timer.After(3, function() Guard("vendor run", RouteChanged, true) end)
@@ -3850,6 +4250,52 @@ local function OnEvent(event, ...)
       end
       for _, r in pairs(me.rec) do r.t = time() end
     end
+    -- One-time upgrade: backfill exact rawPosts, rawSold, dryPosts, postVal and lost deposits
+    -- from existing ledger, closed flips and open positions without losing any saved history.
+    if (me.recRev or 0) < 2 then
+      local lastP = {}
+      for _, r in pairs(me.rec) do
+        r.rawPosts, r.rawSold, r.dryPosts = 0, 0, 0
+        r.rawExp = math.floor((r.expired or 0) + 0.5)
+        r.depLost, r.postVal = r.depLost or 0, r.postVal or 0
+      end
+      for _, e in ipairs(me.ledger) do
+        local t, kind, name, qty, gold, prof, unitP = e[1] or 0, e[2] or "", e[3], e[4] or 0, e[5] or 0, e[6], e[7] or 0
+        local r = name and me.rec[name]
+        if r then
+          if kind == "post" or kind == "deposit" then
+            r.postVal = (r.postVal or 0) + qty * unitP
+            r.lastDep = math.max(0, -gold)
+            if t - (lastP[name] or 0) > 600 then
+              r.rawPosts = (r.rawPosts or 0) + 1
+              r.dryPosts = (r.dryPosts or 0) + 1
+              lastP[name] = t
+            end
+          elseif kind == "sale" or kind == "sale to vendor" or kind:find("^sale %(booked") then
+            r.rawSold = (r.rawSold or 0) + qty
+            if (prof or 0) > 0 then r.dryPosts = 0 end
+          end
+        end
+      end
+      for _, c in ipairs(me.closed) do
+        local r = c.name and me.rec[c.name]
+        if r and (c.deposits or 0) > 0 then r.depLost = (r.depLost or 0) + c.deposits end
+      end
+      for _, pos in pairs(me.pos) do
+        local r = pos.name and me.rec[pos.name]
+        if r and (pos.expired or 0) > 0 and (pos.posts or 0) > 0 then
+          r.depLost = (r.depLost or 0) + pos.expired * (pos.depPaid / pos.posts)
+        end
+      end
+      for _, r in pairs(me.rec) do
+        r.rawPosts = math.max(r.rawPosts or 0, math.ceil((r.posts or 0) - 0.05))
+        r.rawSold = math.max(r.rawSold or 0, math.floor((r.sold or 0) + 0.5))
+        if r.rawExp > 0 and (r.depLost or 0) == 0 and (r.lastDep or 0) > 0 then
+          r.depLost = r.rawExp * r.lastDep
+        end
+      end
+      me.recRev = 2
+    end
     if not me.boughtNames then
       me.boughtNames = {}
       for _, e in ipairs(me.ledger) do
@@ -3874,8 +4320,10 @@ local function OnEvent(event, ...)
     end
     me.vstats = me.vstats or { n = 0, profit = 0, sold = 0, made = 0, since = time() }
     PruneHistory()
+    ns.SnapWealth()
     C_Timer.NewTicker(5, function()
       Guard("automatic booking", AutoBook)
+      Guard("wealth snapshot", ns.SnapWealth)
     end)
     ns.faction = faction
     pcall(ImportCJ, faction)
@@ -3927,12 +4375,17 @@ local function OnEvent(event, ...)
   elseif event == "COMMODITY_PURCHASE_SUCCEEDED" then
     OnPurchaseSucceeded()
   elseif event == "PLAYER_LOGOUT" then
-    if me then me.savedAt = time() end            -- (see ns.ImportUser)
+    if me then
+      me.savedAt = time()                         -- (see ns.ImportUser)
+      ns.SnapWealth()
+    end
   elseif event == "OWNED_AUCTIONS_UPDATED" then
     if out and out.kind == "owned" then out = nil end
     ReadOwned()
+    ns.SnapWealth()
     Refresh()
   elseif event == "AUCTION_HOUSE_AUCTION_CREATED" then
+    ns.bagCache = nil
     OnAuctionCreated()
   elseif event == "AUCTION_HOUSE_SHOW_ERROR" then
     if posting and posting.sent and GetTime() - posting.at < 8 then
@@ -3947,12 +4400,17 @@ local function OnEvent(event, ...)
   elseif event == "MAIL_INBOX_UPDATE" then
     ScanMail()
   elseif event == "MERCHANT_SHOW" then
+    ns.bagCache = nil
     MerchantOpened()
   elseif event == "MERCHANT_CLOSED" then
+    ns.bagCache = nil
     MerchantClosed()
   elseif event == "MERCHANT_UPDATE" then
     MerchantUpdated()
+  elseif event == "BAG_UPDATE" then
+    ns.bagCache = nil
   elseif event == "BAG_UPDATE_DELAYED" then
+    ns.bagCache = nil
     if merchantSnap then UpdateNpcButton() end
     Refresh()
   end
@@ -3962,6 +4420,6 @@ for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_LOGOUT", "AUCTION_H
   "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_UPDATED",
   "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED",
   "OWNED_AUCTIONS_UPDATED", "AUCTION_HOUSE_AUCTION_CREATED", "AUCTION_HOUSE_SHOW_ERROR", "AUCTION_CANCELED",
-  "MAIL_INBOX_UPDATE", "BAG_UPDATE_DELAYED", "MERCHANT_SHOW", "MERCHANT_CLOSED", "MERCHANT_UPDATE" }) do
+  "MAIL_INBOX_UPDATE", "BAG_UPDATE", "BAG_UPDATE_DELAYED", "MERCHANT_SHOW", "MERCHANT_CLOSED", "MERCHANT_UPDATE" }) do
   pcall(f.RegisterEvent, f, e)
 end

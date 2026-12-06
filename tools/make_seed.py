@@ -39,6 +39,9 @@ def parse(text):
         while True:
             m = TOK.match(text, pos)
             if not m:
+                if not text[pos:].strip():
+                    pos = len(text)
+                    return None
                 raise SystemExit('parse error at %d: %r' % (pos, text[pos:pos + 60]))
             pos = m.end()
             if not m.group(1):
@@ -144,12 +147,13 @@ def write_users(db, saved):
             f.write(''.join(out))
         files.append(fname + '.lua')
         print('%s: %s, %.0f KB' % (path, who, os.path.getsize(path) / 1024))
+    all_user_files = sorted(f for f in os.listdir(udir) if f.lower().endswith('.lua'))
     toc = os.path.join(ROOT, 'QuickFlip.toc')
     raw = open(toc, encoding='utf-8', newline='').read()
     nl = '\r\n' if '\r\n' in raw else '\n'
     lines = [l for l in raw.replace('\r\n', '\n').split('\n') if not l.lower().startswith('users')]
     at = lines.index('Core.lua')
-    lines[at:at] = ['users' + BS + f for f in files]
+    lines[at:at] = ['users' + BS + f for f in all_user_files]
     new = nl.join(lines)
     if new != raw:
         with open(toc, 'w', encoding='utf-8', newline='') as f:

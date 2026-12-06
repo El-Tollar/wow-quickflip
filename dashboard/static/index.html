@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuickFlip — Tableau de Bord Or</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-coin">QF</div>
+      <div>
+        <h1>QuickFlip <span class="gold-accent">Gold Tracker</span></h1>
+        <p class="subtitle" id="charSubtitle">Chargement des données WoW Forever…</p>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="select-group" id="charPickerWrap" hidden>
+        <label for="charSelect">Personnage</label>
+        <select id="charSelect"></select>
+      </div>
+      <div class="sync-pill" id="syncPill" title="WoW écrit QuickFlip.lua lors d'un /reload ou d'une déconnexion">
+        <span class="sync-dot" id="syncDot"></span>
+        <span id="syncText">Connexion…</span>
+      </div>
+      <button class="btn btn-ghost" id="refreshBtn" title="Relire QuickFlip.lua maintenant">↻ Actualiser</button>
+    </div>
+  </header>
+
+  <nav class="tabs-bar" id="mainTabs">
+    <button class="tab-btn active" data-tab="overview">Vue d'ensemble</button>
+    <button class="tab-btn" data-tab="wealth">Fortune &amp; Stock Réel</button>
+    <button class="tab-btn" data-tab="portfolio">Portefeuille <span class="badge" id="openCountBadge">0</span></button>
+    <button class="tab-btn" data-tab="performance">Flips &amp; Scores <span class="badge" id="closedCountBadge">0</span></button>
+    <button class="tab-btn" data-tab="market">Explorateur HV <span class="badge" id="marketCountBadge">0</span></button>
+    <button class="tab-btn" data-tab="ledger">Journal &amp; Diag</button>
+  </nav>
+
+  <main class="container">
+    <div id="errorBanner" class="error-banner" hidden></div>
+
+    <!-- ======================= TAB 1: OVERVIEW ======================= -->
+    <section class="tab-panel active" id="tab-overview">
+      <div class="kpi-grid" id="kpiGrid"></div>
+
+      <div class="grid-2col-wide">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Évolution des Gains Nets</h2>
+              <p class="card-sub" id="chartSub">Profit cumulé après commission HV et dépôts</p>
+            </div>
+            <div class="segmented" id="chartModeGroup">
+              <button class="seg-btn active" data-mode="cum">Cumulé</button>
+              <button class="seg-btn" data-mode="daily">Par jour</button>
+              <button class="seg-btn" data-mode="hourly">Par heure</button>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="profitChart" height="280"></canvas>
+            <div class="chart-tooltip" id="profitTooltip" hidden></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Pistes pour Maximiser l'Or</h2>
+              <p class="card-sub">Analyse automatique de tes résultats réels</p>
+            </div>
+          </div>
+          <div class="insights-list" id="insightsList"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Rentabilité par Stratégie</h2>
+            <p class="card-sub">Comparaison des types d'achats sur tes flips terminés et ton stock actif</p>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table" id="strategyTable">
+            <thead>
+              <tr>
+                <th>Stratégie</th>
+                <th class="num">Flips finis</th>
+                <th class="num">Réussite</th>
+                <th class="num">Or investi</th>
+                <th class="num">Profit net</th>
+                <th class="num">ROI</th>
+                <th class="num">Or / h actif</th>
+                <th class="num">Expirations</th>
+                <th class="num">Vente médiane</th>
+                <th class="num">En cours</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2col">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Top Vaches à Lait</h2>
+              <p class="card-sub">Objets qui t'ont rapporté le plus d'or net</p>
+            </div>
+            <div class="segmented" id="topFlopScope">
+              <button class="seg-btn active" data-scope="closed">Flips finis</button>
+              <button class="seg-btn" data-scope="ledger">Tout le journal</button>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table compact" id="topGoodsTable">
+              <thead>
+                <tr>
+                  <th>Marchandise</th>
+                  <th class="num">Flips / Ventes</th>
+                  <th class="num">ROI</th>
+                  <th class="num">Profit net</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Flops &amp; Mangeurs de Dépôts</h2>
+              <p class="card-sub">Objets les moins rentables ou à surveiller</p>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table compact" id="flopGoodsTable">
+              <thead>
+                <tr>
+                  <th>Marchandise &amp; Statut</th>
+                  <th class="num">Expirations / Posts</th>
+                  <th class="num">Dépôts</th>
+                  <th class="num">Résultat net</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================= TAB 1.5: WEALTH & REALISTIC STOCK ======================= -->
+    <section class="tab-panel" id="tab-wealth">
+      <div class="kpi-grid" id="wealthKpiGrid"></div>
+
+      <div class="card">
+        <div class="card-header wrap-gap">
+          <div>
+            <h2>Évolution Temporelle Réaliste (Mark-to-Market heure par heure)</h2>
+            <p class="card-sub" id="wealthChartSub">Croise tes achats/ventes avec les prix réels de l'HV à chaque heure</p>
+          </div>
+          <div class="segmented" id="wealthModeGroup">
+            <button class="seg-btn active" data-wmode="net">Bilan Net Réel</button>
+            <button class="seg-btn" data-wmode="stock">Valeur du Stock vs Coût</button>
+            <button class="seg-btn" data-wmode="total">Fortune Totale</button>
+          </div>
+        </div>
+        <div class="chart-legend" id="wealthLegend"></div>
+        <div class="chart-wrap tall">
+          <canvas id="wealthChart" height="310"></canvas>
+          <div class="chart-tooltip" id="wealthTooltip" hidden></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header wrap-gap">
+          <div>
+            <h2>Valorisation Réaliste du Stock Ligne par Ligne</h2>
+            <p class="card-sub">Pondère ta place dans la file HV, la médiane 24h, l'ancienneté et la commission de 5%</p>
+          </div>
+          <div class="filters-row">
+            <input type="search" id="valSearch" class="input" placeholder="Rechercher un objet…" />
+            <select id="valSort" class="input">
+              <option value="realisticValue">Trier : Plus grosse valeur réaliste</option>
+              <option value="realisticLoss">Trier : Pires moins-values réalistes</option>
+              <option value="realisticGain">Trier : Meilleures plus-values réalistes</option>
+              <option value="openCost">Trier : Coût payé</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table" id="valuationTable">
+            <thead>
+              <tr>
+                <th>Marchandise</th>
+                <th>Type</th>
+                <th class="num">Qté</th>
+                <th class="num">Coût payé</th>
+                <th class="num">Pire cas (Min HV)</th>
+                <th class="num">Valeur Réaliste</th>
+                <th class="num">Cible (Posté)</th>
+                <th class="num">Écart Réaliste</th>
+                <th>Diagnostic de Liquidité</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================= TAB 2: PORTFOLIO ======================= -->
+    <section class="tab-panel" id="tab-portfolio">
+      <div class="card">
+        <div class="card-header wrap-gap">
+          <div>
+            <h2>Positions Ouvertes (Stock Actuel)</h2>
+            <p class="card-sub" id="portfolioSummarySub">Clique sur un objet pour voir sa courbe HV, ou copie la commande /qf drop</p>
+          </div>
+          <div class="filters-row">
+            <input type="search" id="posSearch" class="input" placeholder="Rechercher un objet…" />
+            <select id="posKindFilter" class="input">
+              <option value="">Toutes stratégies</option>
+              <option value="wall">WALL</option>
+              <option value="npc">NPC</option>
+              <option value="range">RANGE</option>
+              <option value="leftover">LEFTOVER</option>
+              <option value="manual">MANUAL</option>
+            </select>
+            <select id="posSort" class="input">
+              <option value="openCost">Trier : Or immobilisé</option>
+              <option value="projectedProfit">Trier : Profit cible</option>
+              <option value="marketLatentProfit">Trier : Latent au prix HV</option>
+              <option value="ageHours">Trier : Plus ancien</option>
+              <option value="depositsNet">Trier : Dépôts payés</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table" id="positionsTable">
+            <thead>
+              <tr>
+                <th>Marchandise</th>
+                <th>Type</th>
+                <th class="num">Restant</th>
+                <th class="num">Coût unit.</th>
+                <th class="num">Or engagé</th>
+                <th class="num">Cible / Posté</th>
+                <th class="num">Min HV actuel</th>
+                <th class="num">Profit cible</th>
+                <th class="num">Dépôts</th>
+                <th class="num">Âge</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================= TAB 3: PERFORMANCE ======================= -->
+    <section class="tab-panel" id="tab-performance">
+      <div class="subtabs-row">
+        <div class="segmented" id="perfSubTabs">
+          <button class="seg-btn active" data-sub="closed">Flips Clôturés</button>
+          <button class="seg-btn" data-sub="records">Scores par Objet (GoodScore)</button>
+        </div>
+      </div>
+
+      <div class="card" id="closedFlipsCard">
+        <div class="card-header wrap-gap">
+          <div>
+            <h2>Historique des Flips Clôturés</h2>
+            <p class="card-sub">Chaque position entièrement vendue (ou abandonnée via /qf drop)</p>
+          </div>
+          <div class="filters-row">
+            <input type="search" id="closedSearch" class="input" placeholder="Rechercher…" />
+            <select id="closedKindFilter" class="input">
+              <option value="">Toutes stratégies</option>
+              <option value="wall">WALL</option>
+              <option value="npc">NPC</option>
+              <option value="range">RANGE</option>
+              <option value="leftover">LEFTOVER</option>
+            </select>
+            <select id="closedOutcomeFilter" class="input">
+              <option value="">Tous résultats</option>
+              <option value="won">Gagnants (&gt; 0)</option>
+              <option value="lost">Perdants (≤ 0)</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table" id="closedTable">
+            <thead>
+              <tr>
+                <th>Date fin</th>
+                <th>Marchandise</th>
+                <th>Stratégie</th>
+                <th class="num">Quantité</th>
+                <th class="num">Coût</th>
+                <th class="num">Net reçu</th>
+                <th class="num">Dépôts nets</th>
+                <th class="num">Profit net</th>
+                <th class="num">ROI</th>
+                <th class="num">Posts (Exp.)</th>
+                <th class="num">Durée</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="recordsCard" hidden>
+        <div class="card-header wrap-gap">
+          <div>
+            <h2>Profil Dynamique &amp; Score par Marchandise (0–100)</h2>
+            <p class="card-sub" id="recordsSub">Mise progressive (Sonde → Croisière → Boost), prime de risque et pause temporaire</p>
+          </div>
+          <div class="filters-row">
+            <input type="search" id="recSearch" class="input" placeholder="Filtrer une marchandise…" />
+            <select id="recTierFilter" class="input">
+              <option value="">Tous les profils</option>
+              <option value="boost">Boost (130%)</option>
+              <option value="cruise">Croisière</option>
+              <option value="probe">Sonde (Test)</option>
+              <option value="cautious">Prudent (Marge+)</option>
+              <option value="cooldown">En pause (Cooldown)</option>
+              <option value="banned">Bannis manuellement</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table" id="recordsTable">
+            <thead>
+              <tr>
+                <th class="num">Score</th>
+                <th>Marchandise</th>
+                <th>Profil Dynamique</th>
+                <th class="num">Prime Marge</th>
+                <th class="num">Postés (Essais)</th>
+                <th class="num">% Écoulé</th>
+                <th class="num">Vitesse</th>
+                <th class="num">Dépôts perdus</th>
+                <th class="num">Profit net</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================= TAB 4: MARKET EXPLORER ======================= -->
+    <section class="tab-panel" id="tab-market">
+      <div class="market-layout">
+        <div class="card market-sidebar">
+          <div class="card-header">
+            <div>
+              <h2>Marchandises HV</h2>
+              <p class="card-sub">Scans sur 7 jours (tranches de 10 min)</p>
+            </div>
+          </div>
+          <div class="market-filters">
+            <input type="search" id="mktSearch" class="input full" placeholder="Nom ou ID d'objet…" />
+            <label class="chk-label">
+              <input type="checkbox" id="mktNamedOnly" checked />
+              <span>Noms connus uniquement</span>
+            </label>
+          </div>
+          <div class="market-list" id="marketList"></div>
+        </div>
+
+        <div class="card market-detail">
+          <div class="card-header wrap-gap">
+            <div>
+              <h2 id="mktTitle">Sélectionne une marchandise</h2>
+              <p class="card-sub" id="mktMeta">—</p>
+            </div>
+            <div class="segmented" id="mktRangeGroup">
+              <button class="seg-btn" data-hours="24">24h</button>
+              <button class="seg-btn active" data-hours="72">3 jours</button>
+              <button class="seg-btn" data-hours="168">7 jours</button>
+            </div>
+          </div>
+          <div class="chart-wrap tall">
+            <canvas id="marketChart" height="320"></canvas>
+            <div class="chart-tooltip" id="marketTooltip" hidden></div>
+          </div>
+          <div class="chart-wrap sub-chart">
+            <canvas id="volumeChart" height="130"></canvas>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================= TAB 5: LEDGER & DIAG ======================= -->
+    <section class="tab-panel" id="tab-ledger">
+      <div class="grid-2col">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Précision des Signaux &amp; Garde-fous</h2>
+              <p class="card-sub">Vérifie si les signaux et blocages (Hold) tapent juste</p>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table compact" id="signalsTable">
+              <thead>
+                <tr>
+                  <th>Signal</th>
+                  <th class="num">Vérifiés</th>
+                  <th class="num">Cible atteinte</th>
+                  <th class="num">Taux</th>
+                  <th class="num">Délai médian</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>État du Scanner &amp; Erreurs Lua</h2>
+              <p class="card-sub" id="diagSub">Diagnostics de la dernière session enregistrée</p>
+            </div>
+          </div>
+          <div id="diagBox" class="diag-box"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header wrap-gap">
+          <div>
+            <h2>Journal des Opérations (Ledger)</h2>
+            <p class="card-sub">Les 2 000 dernières opérations enregistrées par QuickFlip</p>
+          </div>
+          <div class="filters-row">
+            <input type="search" id="ledgerSearch" class="input" placeholder="Objet…" />
+            <select id="ledgerKindFilter" class="input">
+              <option value="">Toutes opérations</option>
+              <option value="buy">Achats (HV + PNJ)</option>
+              <option value="sale">Ventes flip</option>
+              <option value="post">Mises en vente (dépôts)</option>
+              <option value="other">Autres / Hors flip</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table" id="ledgerTable">
+            <thead>
+              <tr>
+                <th>Date / Heure</th>
+                <th>Opération</th>
+                <th>Marchandise</th>
+                <th class="num">Quantité</th>
+                <th class="num">Prix unit.</th>
+                <th class="num">Flux d'or</th>
+                <th class="num">Impact profit</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

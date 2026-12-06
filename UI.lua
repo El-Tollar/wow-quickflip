@@ -3,7 +3,7 @@ local ADDON, ns = ...
 local Money = ns.Money
 
 local W, H, ROWS, ROW_H = 600, 616, 11, 40
-local TABS = { { "steps", "Missions" }, { "session", "Session" }, { "settings", "Settings" } }
+local TABS = { { "steps", "Missions" }, { "session", "Session" }, { "stats", "Stats" }, { "settings", "Settings" } }
 local LIGHTS = { green = { 0.2, 0.85, 0.3 }, yellow = { 1, 0.82, 0.1 }, red = { 0.9, 0.2, 0.2 }, grey = { 0.4, 0.4, 0.45 } }
 
 local win, rows, tabButtons, settingsPanel = nil, {}, {}, nil
@@ -59,7 +59,7 @@ local function StepRows()
       local plan = s.cand.plan
       r.onClick = function() ns.OpenBuy(s.id, plan and plan.units or 1, s.cand.name, plan and plan.yoloTarget, s.vendor, nil, s.wall) end
     elseif s.kind == "post" then
-      r.onClick = function() ns.Post(s) end
+      if not s.locked and not s.button:find("^Posting") then r.onClick = function() ns.Post(s) end end
     elseif s.kind == "npc" then
       r.onClick = function() ns.Route(s.run) end
     elseif s.kind == "npcbest" then
@@ -155,7 +155,9 @@ local function PaintRaw()
     return
   end
   settingsPanel:Hide()
-  if tab == "session" then list = SessionRows() else list = StepRows() end
+  if tab == "session" then list = SessionRows()
+  elseif tab == "stats" then list = ns.StatsRows()
+  else list = StepRows() end
   local skip = 0
   shown = ROWS
   offset = math.max(0, math.min(offset, #list - shown))
@@ -626,7 +628,49 @@ function ns.PaintRoute()
 end
 
 SLASH_QUICKFLIP1, SLASH_QUICKFLIP2 = "/quickflip", "/qf"
-SlashCmdList.QUICKFLIP = function()
+--   /qf              open or close the window
+--   /qf list         your open flips, with what is listed / in the bags
+--   /qf drop <name>  stop tracking a flip (part of the name, or the item id). A good with
+--                    an open flip is never bought again until it is gone: this frees it.
+--   /qf help         this list
+SlashCmdList.QUICKFLIP = function(msg)
   if not ns.db then return end
-  if win and win:IsShown() then win:Hide() else ns.Show() end
+  local cmd, rest = (msg or ""):match("^%s*(%S*)%s*(.-)%s*$")
+  cmd = (cmd or ""):lower()
+  if cmd == "" then
+    if win and win:IsShown() then win:Hide() else ns.Show() end
+  elseif cmd == "list" then
+    local list = ns.Positions()
+    if #list == 0 then ns.Print("No open flips.") return end
+    ns.Print(("%d open flips:"):format(#list))
+    for _, p in ipairs(list) do
+      ns.Print(("  [%d] %s  -  %d of %d unsold, paid %s each, target %s  -  %d listed, %d in bags  -  held %.1fh"):format(
+        p.id, p.name, p.open, p.units, Money(p.avg), Money(p.target or 0), p.listed, p.bags, (time() - (p.at or time())) / 3600))
+    end
+  elseif cmd == "drop" then
+    if rest == "" then ns.Print("Usage: /qf drop <part of the name, or the item id>  (see /qf list)") return end
+    local id, hits = tonumber(rest), {}
+    for _, p in ipairs(ns.Positions()) do
+      if (id and p.id == id) or (not id and p.name:lower():find(rest:lower(), 1, true)) then hits[#hits + 1] = p end
+    end
+    if #hits == 0 then ns.Print(("No open flip matches \"%s\". See /qf list."):format(rest))
+    elseif #hits > 1 then
+      ns.Print(("%d flips match \"%s\": be more precise, or use the id in brackets."):format(#hits, rest))
+      for _, p in ipairs(hits) do ns.Print(("  [%d] %s"):format(p.id, p.name)) end
+    else
+      ns.Guard("/qf drop", ns.Drop, hits[1].id)
+    end
+  elseif cmd == "ban" then
+    if rest == "" then ns.Print("Usage: /qf ban <exact item name or item id>  (see /qf bans)") return end
+    ns.Guard("/qf ban", ns.Ban, rest)
+  elseif cmd == "unban" then
+    if rest == "" then ns.Print("Usage: /qf unban <item name or item id>  (see /qf bans)") return end
+    ns.Guard("/qf unban", ns.Unban, rest)
+  elseif cmd == "bans" then
+    local list = ns.Bans and ns.Bans() or {}
+    if #list == 0 then ns.Print("No manually banned goods.") return end
+    ns.Print(("%d banned good(s): %s"):format(#list, table.concat(list, ", ")))
+  else
+    ns.Print("/qf  window  |  /qf list  open flips  |  /qf drop <name|id>  |  /qf ban <name|id>  |  /qf unban <name|id>  |  /qf bans")
+  end
 end
