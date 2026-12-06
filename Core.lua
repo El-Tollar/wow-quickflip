@@ -49,6 +49,8 @@ local DEFAULTS = {
   noAmmo = 1,         -- 1 = never buy ammunition (bullets, arrows): bulky to carry, slow to sell
   npcPerMin = 30,     -- an NPC buy must earn this many silver per minute spent clicking it through at the vendor
   npcDiscount = 10,   -- your vendor discount in %, applied to list prices taken from Crafter's Journal
+  npcWorld = 0,       -- 1 = world tour: vendors anywhere in the world, not only in your capital
+  tourStop = 100,     -- world tour: a stop outside your capital must bring this many silver of profit
   scoreMin = 40,      -- a good with a track record under this score is not bought
   wDemand = 40,       -- score weights: how much of what you list the market takes
   wSpeed = 25,        -- ...how fast it sells
@@ -1770,7 +1772,7 @@ local function Evaluate()
       local m = market[id]
       local name = ItemName(id) or v.name
       local reqNpc = name and ns.ReqMarkup(name, S.npcMargin) or S.npcMargin
-      if not v.limited and v.map == ns.HomeMap() and m and now - m.at < 180 and m.min * cutK >= v.p * (1 + reqNpc / 100) then
+      if not v.limited and (v.map == ns.HomeMap() or S.npcWorld == 1) and m and now - m.at < 180 and m.min * cutK >= v.p * (1 + reqNpc / 100) then
         -- never a second helping: while units of this good from an earlier buy are still unsold
         -- (listed, in the mail or in your bags), it isn't offered again
         if name and not PoorRecord(name, id) and not StuckReason(id, now) and (OpenUnits(id, true) < 1e8 or npcArm[id]) then
@@ -1782,7 +1784,7 @@ local function Evaluate()
       end
     end
     table.sort(npcRuns, function(a, b) return (a.plan and a.plan.profit or 0) > (b.plan and b.plan.profit or 0) end)
-    for i = #npcRuns, 13, -1 do npcRuns[i] = nil end
+    for i = #npcRuns, S.npcWorld == 1 and 31 or 13, -1 do npcRuns[i] = nil end
   end
 
   if S.session == 1 then BuildSession(now, gt) else wipe(sess.rows) end
@@ -2029,7 +2031,7 @@ function ns.Steps()
       local taken = ns.Promised()
       out[#out + 1] = { kind = "npcbest", order = 3.09, cost = gold, profit = profit,
         title = ("|cffcc99ff%s|r  %d goods from %d vendors for %s  -  profit %s  -  %d of your %d free bag slots"):format(
-          next(npcArm) and "NPC RUN, MORE" or "NPC RUN", #set, nv, Money(gold), Money(profit), slots, math.max(0, ns.FreeSlots() - taken)),
+          (S.npcWorld == 1 and "WORLD TOUR" or "NPC RUN") .. (next(npcArm) and ", MORE" or ""), #set, nv, Money(gold), Money(profit), slots, math.max(0, ns.FreeSlots() - taken)),
         sub = table.concat(parts, ", "),
         button = "Accept" }
     end
@@ -2543,8 +2545,19 @@ end
 --   * in which order: the shortest path from where you stand through every stop (every order
 --     is tried up to 7 stops, nearest-next beyond that).
 -- The first stop is marked on the map; buying there moves the mark to the next one.
-local NPC_KEEP = 7200
+-- World tour (a setting): the same run, with vendors anywhere in the world.
+--   * goods no vendor of your capital sells come in, at the list price with no discount (your
+--     standing with a far-off vendor's faction isn't known); a good your capital sells is still
+--     bought there;
+--   * which vendor, and in which order: stops are added one at a time, each where it lengthens
+--     the path least for the profit it carries, on a path that starts where you stand and ends
+--     at the auction house you left from;
+--   * a stop outside your capital must carry a least profit (a setting), or its goods are left
+--     out and the bag room goes to the others;
+--   * accepted goods are kept six hours instead of two.
+local function NpcKeep() return S and S.npcWorld == 1 and 21600 or 7200 end
 local routeCache, routeMarked, routeUid
+local spotMemo = {}                -- NPC id -> where it stands in the world
 
 -- the city NPC runs stay in: your faction's capital, where the auction house is
 function ns.HomeMap() return ns.faction == "Alliance" and 1453 or 1454 end
@@ -2623,15 +2636,20 @@ function ns.NpcIdOf(id, v)
   return best
 end
 
-local function BuildRoute()
+local function BuildRoute(arm)
   local now = time()
-  for id, a in pairs(npcArm) do
-    local av = V and V[id]
-    if type(a) ~= "table" or not a.plan or now - (a.t or 0) > NPC_KEEP
-      or ((av and av.map or a.map) ~= ns.HomeMap())
-      or ns.NOT_VENDOR[id] or not av then npcArm[id] = nil end   -- (no vendor known for it any more: struck off)
+  local world = S.npcWorld == 1
+  if not arm then
+    arm = npcArm
+    for id, a in pairs(npcArm) do
+      local av = V and V[id]
+      if type(a) ~= "table" or not a.plan or now - (a.t or 0) > NpcKeep()
+        or (not world and (av and av.map or a.map) ~= ns.HomeMap())
+        or ns.NOT_VENDOR[id] or not av then npcArm[id] = nil end   -- (no vendor known for it any more: struck off)
+    end
   end
   local spot, here = PlayerSpot()
+  local home = world and me and type(me.ahSpot) == "table" and me.ahSpot or nil
   local D = VendorDB()
   local side = ns.faction == "Alliance" and "A" or "H"
   local cands, goods = {}, {}
@@ -2645,22 +2663,31 @@ local function BuildRoute()
         local info = C_Map.GetMapInfo(map)
         zone = info and info.name
       end
-      c = { npc = npc, npcId = npcId, zone = zone, map = map, x = x, y = y, sells = {}, spot = WorldPos(map, x, y) }
+      local sp = npcId and spotMemo[npcId]
+      if not sp then
+        sp = WorldPos(map, x, y)
+        if npcId then spotMemo[npcId] = sp end
+      end
+      c = { npc = npc, npcId = npcId, zone = zone, map = map, x = x, y = y, sells = {}, spot = sp }
       cands[key] = c
     end
     c.sells[id] = true
   end
-  for id, a in pairs(npcArm) do
+  for id, a in pairs(arm) do
     goods[#goods + 1] = id
     local v = V and V[id]
     if v then cand(v.npc, ns.NpcIdOf(id, v), v.zone, v.map, v.x, v.y, id)
     else cand(a.npc, a.npcId, a.zone, a.map, a.x, a.y, id) end
-    local vmap = (v and v.map) or a.map
+    -- other vendors the list names for it: those of your capital; on a world tour, for a good
+    -- your capital doesn't sell, those anywhere (all at the same list price)
+    local far = world and ((v and v.map) or a.map) ~= ns.HomeMap()
+    local no = db.notSold and db.notSold[id]
     local sellers = D and D.MatVendors and D.MatVendors[id]
     if type(sellers) == "table" then
       for _, npcID in ipairs(sellers) do
         local n = D.NPCs[npcID]
-        if type(n) == "table" and (n[2] == side or n[2] == "") and n[3] and n[3] == ns.HomeMap() and n[4] and n[5] then
+        if type(n) == "table" and (n[2] == side or n[2] == "") and n[3] and (far or n[3] == ns.HomeMap()) and n[4] and n[5]
+          and not (no and no[npcID]) then
           cand(n[1], npcID, nil, n[3], n[4], n[5], id)
         end
       end
@@ -2670,35 +2697,56 @@ local function BuildRoute()
   local left, nleft, stops = {}, #goods, {}
   for _, id in ipairs(goods) do left[id] = true end
   while nleft > 0 do
-    local best, bestN, bestD
+    local best, bestN, bestD, bestAt
     for _, c in pairs(cands) do
-      local n = 0
-      for id in pairs(c.sells) do if left[id] then n = n + 1 end end
-      local d = Gap(spot, c.spot)
-      if n > 0 and (not best or n > bestN or (n == bestN and d < bestD)) then best, bestN, bestD = c, n, d end
+      local n, worth = 0, 0
+      for id in pairs(c.sells) do
+        if left[id] then n, worth = n + 1, worth + math.max(1, arm[id].plan.profit or 1) end
+      end
+      if n > 0 and world then
+        -- world tour: the yards this vendor adds to the path, at the place in it where it adds
+        -- the fewest, for each copper of profit it carries (bestN: that ratio, lowest wins)
+        local add, at = math.huge, 1
+        for k = 1, #stops + 1 do
+          local prev = k > 1 and stops[k - 1].spot or spot
+          local nxt = stops[k] and stops[k].spot or home
+          local d = ((prev or k > 1) and Gap(prev, c.spot) or 0)
+          if nxt then d = d + Gap(c.spot, nxt) - ((prev or k > 1) and Gap(prev, nxt) or 0) end
+          if d < add then add, at = d, k end
+        end
+        local score = (add + 30) / worth
+        if not best or score < bestN then best, bestN, bestAt = c, score, at end
+      elseif n > 0 then
+        local d = Gap(spot, c.spot)
+        if not best or n > bestN or (n == bestN and d < bestD) then best, bestN, bestD = c, n, d end
+      end
     end
     if not best then break end
     local stop = { npc = best.npc, npcId = best.npcId, zone = best.zone, map = best.map, x = best.x, y = best.y,
-      spot = best.spot, goods = {} }
+      spot = best.spot, goods = {}, profit = 0 }
     for id in pairs(best.sells) do
       if left[id] then
         left[id], nleft = nil, nleft - 1
-        local a = npcArm[id]
+        local a = arm[id]
         stop.goods[#stop.goods + 1] = { id = id, name = ItemName(id) or a.name or "?", units = a.plan.units, cost = a.plan.cost }
+        stop.profit = stop.profit + (a.plan.profit or 0)
       end
     end
     table.sort(stop.goods, function(x, y) return x.id < y.id end)
-    stops[#stops + 1] = stop
+    table.insert(stops, bestAt or (#stops + 1), stop)
   end
-  -- shortest path through the stops, from where you stand
+  -- shortest path through the stops, from where you stand (a world tour: and back to the
+  -- auction house; past 7 stops it keeps the order they were slotted in)
   local n = #stops
-  if n < 2 then return stops end
+  if n < 2 or (world and n > 7) then return stops end
   local order = {}
   if n <= 7 then
     local bestLen, perm, used = math.huge, {}, {}
     local function go(k, last, len)
       if len >= bestLen then return end
       if k > n then
+        if home then len = len + Gap(last, home) end
+        if len >= bestLen then return end
         bestLen = len
         for i = 1, n do order[i] = perm[i] end
         return
@@ -2841,6 +2889,8 @@ end
 
 function ns.Arm(run, plan)
   local v = run.v
+  ns.bestCache = nil
+  if ahOpen and me then me.ahSpot = PlayerSpot() or me.ahSpot end   -- (where a world tour ends)
   npcArm[run.id] = { t = time(), name = run.name, npc = v.npc, npcId = v.npcId, zone = v.zone, map = v.map, x = v.x, y = v.y,
     plan = { units = plan.units, cost = plan.cost, target = plan.target, profit = plan.profit, slots = plan.slots, secs = plan.secs } }
 end
@@ -2863,14 +2913,42 @@ function ns.BestSet()
   table.sort(c, function(a, b)
     return a.plan.profit / math.max(1, a.plan.slots or 1) > b.plan.profit / math.max(1, b.plan.slots or 1)
   end)
-  local out, usedSlots, usedGold, profit = {}, 0, 0, 0
-  for _, r in ipairs(c) do
-    local fit = ns.FitPlan(r.id, r.v, r.plan, usedSlots, usedGold)
-    if fit and fit.profit >= S.minProfit * 100 then
-      out[#out + 1] = { run = r, plan = fit }
-      usedSlots, usedGold, profit = usedSlots + fit.slots, usedGold + fit.cost, profit + fit.profit
+  local world = S.npcWorld == 1
+  local bc = ns.bestCache
+  if world and bc and gt - bc.t < 10 and bc.n == #c then return bc.out, bc.profit, bc.slots, bc.gold end
+  -- World tour: the pick is routed, and a stop outside your capital that carries less profit
+  -- than the setting asks is struck out with its goods; then the pick is made again, so the bag
+  -- room they held goes to the next best goods. (Goods already accepted count towards a stop.)
+  local skip = {}
+  local out, usedSlots, usedGold, profit
+  for _ = 1, 5 do
+    out, usedSlots, usedGold, profit = {}, 0, 0, 0
+    for _, r in ipairs(c) do
+      local fit = not skip[r.id] and ns.FitPlan(r.id, r.v, r.plan, usedSlots, usedGold)
+      if fit and fit.profit >= S.minProfit * 100 then
+        out[#out + 1] = { run = r, plan = fit }
+        usedSlots, usedGold, profit = usedSlots + fit.slots, usedGold + fit.cost, profit + fit.profit
+      end
     end
+    if not world or #out == 0 then break end
+    local trial, struck = {}, false
+    for id, a in pairs(npcArm) do
+      if type(a) == "table" and a.plan then trial[id] = a end
+    end
+    for _, e in ipairs(out) do
+      local v = e.run.v
+      trial[e.run.id] = { name = e.run.name, npc = v.npc, npcId = v.npcId, zone = v.zone, map = v.map, x = v.x, y = v.y, plan = e.plan }
+    end
+    for _, stop in ipairs(BuildRoute(trial)) do
+      if stop.map ~= ns.HomeMap() and stop.profit < S.tourStop * 100 then
+        for _, g in ipairs(stop.goods) do
+          if not npcArm[g.id] then skip[g.id], struck = true, true end
+        end
+      end
+    end
+    if not struck then break end
   end
+  if world then ns.bestCache = { t = gt, n = #c, out = out, profit = profit, slots = usedSlots, gold = usedGold } end
   return out, profit, usedSlots, usedGold
 end
 
@@ -2894,6 +2972,7 @@ end
 
 function ns.ClearRoute()
   wipe(npcArm)
+  ns.bestCache = nil
   RouteChanged(true)
 end
 
@@ -2930,13 +3009,15 @@ local function SeedVendors(faction)
         local no = db.notSold and db.notSold[id]
         if type(npc) == "table" and (npc[2] == side or npc[2] == "") and not (no and no[npcID]) then
           -- only vendors in your capital: an NPC run never leaves the city of the auction house
-          local r = npc[3] == capital and 2 or nil
+          -- (a world tour does: for a good your capital doesn't sell, a vendor elsewhere)
+          local r = (npc[3] == capital and 2) or (S.npcWorld == 1 and npc[3] and npc[4] and npc[5] and 1) or nil
           if r and (not rank or r > rank) then best, rank, bestID = npc, r, npcID end
         end
       end
       if best then
         local info = C_Map and C_Map.GetMapInfo and best[3] and C_Map.GetMapInfo(best[3])
-        V[id] = { p = base * (1 - S.npcDiscount / 100), stack = 1, npc = best[1], zone = (info and info.name) or "?",
+        -- (the discount is your standing in your capital: elsewhere the list price is assumed)
+        V[id] = { p = rank == 2 and base * (1 - S.npcDiscount / 100) or base, stack = 1, npc = best[1], zone = (info and info.name) or "?",
           map = best[3], x = best[4], y = best[5], name = ItemName(id), at = time(), seed = true, npcId = bestID }
         n = n + 1
       elseif old then
@@ -3013,7 +3094,7 @@ local function LearnVendor(final)
   end
   -- standing at a vendor you asked a route to: say what to buy
   for id, a in pairs(npcArm) do
-    if here[id] and time() - a.t < NPC_KEEP and a.plan and not saidBuyHere[id] then
+    if here[id] and time() - a.t < NpcKeep() and a.plan and not saidBuyHere[id] then
       saidBuyHere[id] = true
       Print(("|cffcc99ffBuy here:|r %d x %s (%s): the QuickFlip button above this window buys them. Booked when you close it."):format(
         a.plan.units, ItemName(id) or V[id].name or "?", Money(a.plan.cost)))
@@ -3061,7 +3142,7 @@ local function NpcWanted()
   local out = {}
   if not merchantSnap then return out end
   for id, a in pairs(npcArm) do
-    if a.plan and not a.done and time() - a.t < NPC_KEEP and MerchantIndex(id) then
+    if a.plan and not a.done and time() - a.t < NpcKeep() and MerchantIndex(id) then
       local need = a.plan.units - (BagCount(id) - (merchantSnap[id] or BagCount(id)))
       if need > 0 then out[#out + 1] = { id = id, need = need, name = ItemName(id) or (V[id] and V[id].name) or "?" } end
     end
@@ -3219,7 +3300,7 @@ local function MerchantClosed()
     -- more of an NPC-step good than before: you bought it here
     local gained = BagCount(id) - before
     local a = npcArm[id]
-    if gained > 0 and a and time() - a.t < NPC_KEEP then RecordNpcBuy(id, gained); bought = true end
+    if gained > 0 and a and time() - a.t < NpcKeep() then RecordNpcBuy(id, gained); bought = true end
     local v = me.vendor[id]
     local n = v and math.min(before - BagCount(id), v.qty) or 0
     if n > 0 then
@@ -4100,6 +4181,7 @@ end
 
 function ns.SettingsChanged()
   if ns.faction then pcall(SeedVendors, ns.faction) end
+  ns.bestCache = nil
   wipe(bands)
   wipe(dists)
   -- (positions priced from a plan of their own - wall, NPC run, leftover - keep their price:

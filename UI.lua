@@ -32,7 +32,7 @@ local TYPES = {
     "Open shows the buy page with the quantity set. The slowest and least certain kind of buy." },
   wall = { "WALL BUY", 0.4, 1, 0.8, "A few units listed well under the price where most of the stock sits (the wall).",
     "Open shows the buy page with the quantity set. They are reposted just under the wall." },
-  run = { "NPC RUN", 0.8, 0.6, 1, "Goods a vendor in your capital sells for less than they fetch on the auction house, as one whole run sized to your gold and bag room.",
+  run = { "NPC RUN  /  WORLD TOUR", 0.8, 0.6, 1, "Goods a vendor sells for less than they fetch on the auction house, as one whole run sized to your gold and bag room. NPC RUN stays in your capital; WORLD TOUR (a setting, or /qf tour) goes to vendors anywhere.",
     "Accept adds the run. GO lines then lead you from vendor to vendor." },
   go = { "GO  (a stop of your vendor run)", 0.8, 0.6, 1, "Where to walk next, and what to buy there.",
     "Mark puts the vendor on your map. At the vendor, the QuickFlip button above the vendor window buys everything in one click." },
@@ -248,6 +248,8 @@ local GROUPS = {
     { "npcMargin", "Margin over vendor price (%)", 1, 500, "The auction price, after the cut, must beat the vendor price by this much." },
     { "npcDiscount", "Your vendor discount (%)", 0, 50, "Applied to list prices of vendors you haven't opened yet." },
     { "npcPerMin", "Least silver per minute of buying", 0, 100000, "Drops offers that take too long to click through for what they earn." },
+    { "npcWorld", "World tour: vendors anywhere", 0, 1, "Off: runs stay in your capital. On: goods only sold elsewhere come in, and the route goes from vendor to vendor across the world and back to the auction house." },
+    { "tourStop", "World tour: least profit per stop (silver)", 0, 100000, "A stop outside your capital carrying less than this is left out, and its bag room goes to other goods." },
   } },
   { "Other buy types", "Extra kinds of step, each with its own switch.", {
     { "vendor", "VENDOR: listed under vendor value", 0, 1, "Buy on the auction house, sell straight to any vendor for more." },
@@ -622,7 +624,7 @@ function ns.PaintRoute()
   end
   for i = #route + 1, #p.lines do p.lines[i]:Hide() end
   local slots = ns.Promised()
-  p.title:SetText(("QuickFlip vendor run  |cffffffff%s, %d of %d free slots|r"):format(Money(total), slots, ns.FreeSlots()))
+  p.title:SetText(("QuickFlip %s  |cffffffff%s, %d of %d free slots|r"):format(ns.S.npcWorld == 1 and "world tour" or "vendor run", Money(total), slots, ns.FreeSlots()))
   p:SetHeight(-y + 22)
   p:Show()
 end
@@ -632,6 +634,7 @@ SLASH_QUICKFLIP1, SLASH_QUICKFLIP2 = "/quickflip", "/qf"
 --   /qf list         your open flips, with what is listed / in the bags
 --   /qf drop <name>  stop tracking a flip (part of the name, or the item id). A good with
 --                    an open flip is never bought again until it is gone: this frees it.
+--   /qf tour         world tour on or off: vendor runs that leave your capital
 --   /qf help         this list
 SlashCmdList.QUICKFLIP = function(msg)
   if not ns.db then return end
@@ -666,11 +669,16 @@ SlashCmdList.QUICKFLIP = function(msg)
   elseif cmd == "unban" then
     if rest == "" then ns.Print("Usage: /qf unban <item name or item id>  (see /qf bans)") return end
     ns.Guard("/qf unban", ns.Unban, rest)
+  elseif cmd == "tour" then
+    ns.S.npcWorld = ns.S.npcWorld == 1 and 0 or 1
+    ns.Guard("/qf tour", ns.SettingsChanged)
+    ns.Print(ns.S.npcWorld == 1 and "|cffcc99ffWorld tour ON:|r vendor runs now go to vendors anywhere in the world. Leave the auction house open for a scan, then Accept the WORLD TOUR line."
+      or "World tour off: vendor runs stay in your capital.")
   elseif cmd == "bans" then
     local list = ns.Bans and ns.Bans() or {}
     if #list == 0 then ns.Print("No manually banned goods.") return end
     ns.Print(("%d banned good(s): %s"):format(#list, table.concat(list, ", ")))
   else
-    ns.Print("/qf  window  |  /qf list  open flips  |  /qf drop <name|id>  |  /qf ban <name|id>  |  /qf unban <name|id>  |  /qf bans")
+    ns.Print("/qf  window  |  /qf list  open flips  |  /qf drop <name|id>  |  /qf ban <name|id>  |  /qf unban <name|id>  |  /qf bans  |  /qf tour  world tour on/off")
   end
 end

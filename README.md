@@ -5,7 +5,7 @@ Le plus simple est de dire à ton assistant IA (Claude / Antigravity) :
 Puis ferme et relance complètement le jeu une première fois, va à **Orgrimmar** et ouvre l'Hôtel des Ventes.
 
 > **Important :**
-> - L'addon est optimisé pour **Orgrimmar** (les circuits d'achat PNJ restent exclusivement dans ta capitale pour ne jamais perdre de temps en trajets inter-zones).
+> - L'addon est optimisé pour **Orgrimmar** (par défaut, les circuits d'achat PNJ restent dans ta capitale pour ne pas perdre de temps en trajets inter-zones ; le mode World tour, désactivé par défaut, les étend au monde entier).
 > - **Évite de fermer le jeu sauvagement (Alt+F4)** : WoW n'écrit `SavedVariables\QuickFlip.lua` sur le disque que lors d'une vraie déconnexion ou d'un **`/reload`**. Pense à faire `/reload` régulièrement pour sauvegarder tes scans et alimenter le Dashboard Web.
 
 ---
@@ -63,7 +63,7 @@ Chaque ligne possède un code couleur sur sa tranche gauche :
 | **`STOP BLEED` (Rouge vif)** | Coupe-circuit : le prix HV a trop chuté ou le dépôt mange la valeur du lot. Bloque le repost ruineux et indique s'il vaut mieux vendre au PNJ ou conserver. |
 | **`MAILBOX` (Bleu clair)** | Ventes à encaisser ou objets achetés / expirés à récupérer au courrier. |
 | **`RANGE` (Vert)** | Marchandise dans le bas de son canal habituel avec un historique prouvé de rebond dans le délai imparti. |
-| **`NPC RUN` & `GO` (Violet)** | Produits vendus en stock illimité par les marchands de ta capitale qui se revendent nettement plus cher à l'HV. Optimise la tournée selon tes emplacements de sacs libres et ajoute un bouton d'achat en 1 clic chez le PNJ. |
+| **`NPC RUN` & `GO` (Violet)** | Produits vendus en stock illimité par les marchands de ta capitale qui se revendent nettement plus cher à l'HV. Optimise la tournée selon tes emplacements de sacs libres et ajoute un bouton d'achat en 1 clic chez le PNJ. Avec le réglage **World tour** (ou `/qf tour`), la ligne devient `WORLD TOUR` : les marchands du monde entier sont pris en compte, et l'itinéraire part de ta position, passe par chaque marchand et revient à l'HV. |
 | **`WALL` (Turquoise)** | Petits lots bradés sous un mur de volume réel, validés uniquement si le prix d'achat reste cohérent avec la médiane historique. |
 
 ### Onglets de la fenêtre QuickFlip
