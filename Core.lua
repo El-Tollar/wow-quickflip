@@ -1768,11 +1768,12 @@ local function Evaluate()
   wipe(npcRuns)
   if S.npc == 1 and V and ahOpen and not stats.hold then
     local cutK = 1 - S.cut / 100
-    for id, v in pairs(V) do
+    for id, known in pairs(V) do
+      local v = ns.RunVendor(id)                  -- (the vendor of the city you are in)
       local m = market[id]
-      local name = ItemName(id) or v.name
+      local name = ItemName(id) or known.name
       local reqNpc = name and ns.ReqMarkup(name, S.npcMargin) or S.npcMargin
-      if not v.limited and (v.map == ns.HomeMap() or S.npcWorld == 1) and m and now - m.at < 180 and m.min * cutK >= v.p * (1 + reqNpc / 100) then
+      if v and not v.limited and m and now - m.at < 180 and m.min * cutK >= v.p * (1 + reqNpc / 100) then
         -- never a second helping: while units of this good from an earlier buy are still unsold
         -- (listed, in the mail or in your bags), it isn't offered again
         if name and not PoorRecord(name, id) and not StuckReason(id, now) and (OpenUnits(id, true) < 1e8 or npcArm[id]) then
@@ -2560,8 +2561,22 @@ local function NpcKeep() return S and S.npcWorld == 1 and 21600 or 7200 end
 local routeCache, routeMarked, routeUid
 local spotMemo = {}                -- NPC id -> where it stands in the world
 
--- the city NPC runs stay in: your faction's capital, where the auction house is
-function ns.HomeMap() return ns.faction == "Alliance" and 1453 or 1454 end
+-- The city NPC runs stay in: the city of your faction you are in (Orgrimmar, Thunder Bluff,
+-- Undercity; Stormwind, Ironforge, Darnassus). Outside all of them: the last one you were in,
+-- and before any, your capital.
+ns.CITIES = { Horde = { [1454] = true, [1456] = true, [1458] = true }, Alliance = { [1453] = true, [1455] = true, [1457] = true } }
+function ns.HomeMap()
+  local gt = GetTime()
+  if ns.homeMap and gt - (ns.homeAt or 0) < 2 then return ns.homeMap end
+  local alli = ns.faction == "Alliance"
+  local set = ns.CITIES[alli and "Alliance" or "Horde"]
+  local here = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player")
+  if here and set[here] and me then me.homeMap = here end
+  local home = me and me.homeMap
+  if not (home and set[home]) then home = alli and 1453 or 1454 end
+  if ns.faction then ns.homeMap, ns.homeAt = home, gt end
+  return home
+end
 
 -- Two vendor lists are read as one:
 --   * Crafter's Journal's (the addon itself when loaded, else the copy in VendorData.lua): about
@@ -2606,6 +2621,60 @@ function ns.VendorSold(id)
   if D.Unconfirmed and D.Unconfirmed[id] then return nil end
   local base = type(D.VendorPrices) == "table" and D.VendorPrices[id]
   return type(base) == "number" and base > 0 and base * (1 - S.npcDiscount / 100) or nil
+end
+
+-- The vendor a run in your home city is planned from. V[id] when it stands there; else, for
+-- a good V[id] has in another city:
+--   * the cheapest vendor of the home city you (or the shipped data) saw selling it without limit;
+--   * else one the vendor list names there, at the list price (no discount assumed: your
+--     standing there isn't known until you open it).
+-- Remembered for ten seconds (ns.homeV), and forgotten whenever a vendor window is read.
+function ns.HomeVendor(id)
+  local v = V and V[id]
+  local home = ns.HomeMap()
+  if not v or v.map == home then return v end
+  local gt = GetTime()
+  if not ns.homeV or ns.homeVFor ~= home or gt - (ns.homeVAt or 0) > 10 then
+    ns.homeV, ns.homeVFor, ns.homeVAt = {}, home, gt
+  end
+  local h = ns.homeV[id]
+  if h ~= nil then return h or nil end
+  h = false
+  local seen = ns.Sellers(id)
+  if seen then
+    for npcID, s in pairs(seen) do
+      if type(s) == "table" and not s.limited and s.map == home and s.x and s.y and s.p and (not h or s.p < h.p) then
+        h = { p = s.p, stack = s.stack or 1, npc = s.npc, zone = s.zone, perBuy = s.perBuy, map = s.map, x = s.x, y = s.y,
+          name = v.name, at = s.at, npcId = npcID }
+      end
+    end
+  end
+  if not h and not ns.NOT_VENDOR[id] then
+    local D = VendorDB()
+    local sellers = type(D) == "table" and type(D.MatVendors) == "table" and type(D.NPCs) == "table" and D.MatVendors[id]
+    local base = sellers and type(D.VendorPrices) == "table" and D.VendorPrices[id]
+    if type(sellers) == "table" and type(base) == "number" and base > 0 then
+      local side, no = ns.faction == "Alliance" and "A" or "H", db.notSold and db.notSold[id]
+      for _, npcID in ipairs(sellers) do
+        local n = D.NPCs[npcID]
+        if type(n) == "table" and (n[2] == side or n[2] == "") and n[3] == home and n[4] and n[5] and not (no and no[npcID]) then
+          local info = C_Map and C_Map.GetMapInfo and C_Map.GetMapInfo(home)
+          h = { p = base, stack = D.Bundles and D.Bundles[id] or 1, npc = n[1], zone = (info and info.name) or "?",
+            map = home, x = n[4], y = n[5], name = v.name, at = time(), seed = true, npcId = npcID,
+            unconf = D.Unconfirmed and D.Unconfirmed[id] or nil }
+          break
+        end
+      end
+    end
+  end
+  ns.homeV[id] = h
+  return h or nil
+end
+
+-- the vendor a run for this good is planned from: the home city's; on a world tour, failing
+-- one there, the one known anywhere
+function ns.RunVendor(id)
+  return ns.HomeVendor(id) or (S.npcWorld == 1 and V and V[id]) or nil
 end
 
 -- a map position as yards in the world, so vendors on different maps can be compared
@@ -2669,7 +2738,7 @@ local function BuildRoute(arm)
   if not arm then
     arm = npcArm
     for id, a in pairs(npcArm) do
-      local av = V and V[id]
+      local av = V and ns.RunVendor(id)
       if type(a) ~= "table" or not a.plan or now - (a.t or 0) > NpcKeep()
         or (not world and (av and av.map or a.map) ~= ns.HomeMap())
         or ns.NOT_VENDOR[id] or not av then npcArm[id] = nil end   -- (no vendor known for it any more: struck off)
@@ -2702,7 +2771,7 @@ local function BuildRoute(arm)
   end
   for id, a in pairs(arm) do
     goods[#goods + 1] = id
-    local v = V and V[id]
+    local v = V and ns.RunVendor(id)
     if v then cand(v.npc, ns.NpcIdOf(id, v), v.zone, v.map, v.x, v.y, id)
     else cand(a.npc, a.npcId, a.zone, a.map, a.x, a.y, id) end
     -- other vendors the list names for it: those of your capital; on a world tour, for a good
@@ -2767,7 +2836,7 @@ local function BuildRoute(arm)
         left[id], nleft = nil, nleft - 1
         local a = arm[id]
         stop.goods[#stop.goods + 1] = { id = id, units = a.plan.units, cost = a.plan.cost,
-          name = (ItemName(id) or a.name or "?") .. (V and V[id] and V[id].unconf and " |cffff9933?|r" or "") }
+          name = (ItemName(id) or a.name or "?") .. (V and (ns.RunVendor(id) or {}).unconf and " |cffff9933?|r" or "") }
         stop.profit = stop.profit + (a.plan.profit or 0)
       end
     end
@@ -3048,7 +3117,9 @@ local function SeedVendors(faction)
         if type(npc) == "table" and (npc[2] == side or npc[2] == "") and not (no and no[npcID]) then
           -- only vendors in your capital: an NPC run never leaves the city of the auction house
           -- (a world tour does: for a good your capital doesn't sell, a vendor elsewhere)
-          local r = (npc[3] == capital and 2) or (S.npcWorld == 1 and npc[3] and npc[4] and npc[5] and 1) or nil
+          -- (and a good only another city of your faction sells: offered when you are there)
+          local r = (npc[3] == capital and 3) or (ns.CITIES[faction == "Alliance" and "Alliance" or "Horde"][npc[3]] and npc[4] and npc[5] and 2)
+            or (S.npcWorld == 1 and npc[3] and npc[4] and npc[5] and 1) or nil
           if r and (not rank or r > rank) then best, rank, bestID = npc, r, npcID end
         end
       end
@@ -3056,7 +3127,7 @@ local function SeedVendors(faction)
         local info = C_Map and C_Map.GetMapInfo and best[3] and C_Map.GetMapInfo(best[3])
         -- (the discount is your standing in your capital: elsewhere the list price is assumed)
         -- (stack: how many one purchase gives, for the goods sold several at a time)
-        V[id] = { p = rank == 2 and base * (1 - S.npcDiscount / 100) or base, stack = D.Bundles and D.Bundles[id] or 1,
+        V[id] = { p = rank == 3 and base * (1 - S.npcDiscount / 100) or base, stack = D.Bundles and D.Bundles[id] or 1,
           npc = best[1], zone = (info and info.name) or "?",
           map = best[3], x = best[4], y = best[5], name = ItemName(id), at = time(), seed = true, npcId = bestID,
           unconf = D.Unconfirmed and D.Unconfirmed[id] or nil }
@@ -3109,15 +3180,18 @@ local function LearnVendor(final)
       local perBuy = GetMerchantItemMaxStack and GetMerchantItemMaxStack(i) or nil
       -- A run planned on a list price, and the vendor asks more: the plan is re-costed, or the
       -- good dropped if what it should sell for no longer leaves the margin.
+      -- (planned on: what the plan costs each. Checked when that price was a list price, or
+      -- came from a vendor of another city.)
       local a = npcArm[id]
-      if a and a.plan and old and old.seed and each > old.p * 1.02 then
+      local was = a and a.plan and (a.plan.units or 0) > 0 and a.plan.cost / a.plan.units
+      if was and (not old or old.seed or old.map ~= map) and each > was * 1.02 then
         if lim or (a.plan.target or 0) * (1 - S.cut / 100) < each * (1 + S.npcMargin / 100) then
           npcArm[id], repriced = nil, true
-          Print(("|cffff6060%s costs %s here|r%s, not the %s the vendor list said: no longer worth it, dropped from your run."):format(
-            name or ItemName(id) or "That good", Money(each), lim and " and is in limited stock" or "", Money(old.p)))
+          Print(("|cffff6060%s costs %s here|r%s, not the %s your run was planned on: no longer worth it, dropped from your run."):format(
+            name or ItemName(id) or "That good", Money(each), lim and " and is in limited stock" or "", Money(was)))
         else
           a.plan.cost, repriced = a.plan.units * each, true
-          a.plan.profit = math.max(0, (a.plan.profit or 0) - a.plan.units * (each - old.p))
+          a.plan.profit = math.max(0, (a.plan.profit or 0) - a.plan.units * (each - was))
         end
       end
       if not old or old.seed or old.npc == npc or (old.limited and not lim) or (each <= old.p and (old.limited or not lim)) then
@@ -3150,6 +3224,22 @@ local function LearnVendor(final)
       end
     end
     local gone
+    -- (the same for a vendor of the city you are in, named by the list while V[id] is elsewhere)
+    for id in pairs(npcArm) do
+      local hv = ns.homeV and ns.homeV[id]
+      if hv and hv.seed and hv.npcId == hereId and not here[id] then
+        db.notSold = db.notSold or {}
+        db.notSold[id] = db.notSold[id] or {}
+        db.notSold[id][hereId] = true
+        ns.homeV[id] = nil
+        gone = true
+        if not ns.RunVendor(id) then
+          npcArm[id] = nil
+          Print(("|cffff6060%s is not sold here|r, whatever the vendor list said. Dropped from your run; this vendor won't be named for it again."):format(
+            ItemName(id) or hv.name or "That good"))
+        end
+      end
+    end
     for id, v in pairs(V) do
       if v.seed and v.npcId == hereId and not here[id] then
         db.notSold = db.notSold or {}
@@ -3165,11 +3255,13 @@ local function LearnVendor(final)
       end
     end
     if gone then
+      ns.homeV = nil
       SeedVendors(ns.faction)
       routeCache = nil
       Refresh()
     end
   end
+  ns.homeV = nil                                  -- (what was just read here counts from now on)
   if repriced then
     routeCache = nil
     Refresh()
@@ -3186,7 +3278,7 @@ end
 
 -- What you bought from the vendor of an NPC step becomes a flip, at the vendor's price.
 local function RecordNpcBuy(id, qty)
-  local v, a = V[id], npcArm[id]
+  local v, a = ns.RunVendor(id) or V[id], npcArm[id]
   if not (v and a) then return end
   ns.RolloverPos(id)
   local each = herePrice[id] or v.p
