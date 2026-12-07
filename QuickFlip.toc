@@ -7,6 +7,7 @@
 VendorData.lua
 VendorList.lua
 SeedData.lua
+users\Bank.lua
 users\El.lua
 users\Exxil.lua
 Core.lua
