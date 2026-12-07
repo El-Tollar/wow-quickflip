@@ -2022,9 +2022,10 @@ function ns.Steps()
   do
     local set, profit, slots, gold = ns.BestSet()
     if #set >= 1 then
-      local parts, vendors, nv = {}, {}, 0
+      local parts, vendors, nv, unsure = {}, {}, 0, false
       for _, e in ipairs(set) do
-        parts[#parts + 1] = ("%d x %s"):format(e.plan.units, e.run.name)
+        parts[#parts + 1] = ("%d x %s%s"):format(e.plan.units, e.run.name, e.run.v.unconf and " |cffff9933?|r" or "")
+        if e.run.v.unconf then unsure = true end
         local who = e.run.v.npc or "?"
         if not vendors[who] then vendors[who], nv = true, nv + 1 end
       end
@@ -2032,7 +2033,7 @@ function ns.Steps()
       out[#out + 1] = { kind = "npcbest", order = 3.09, cost = gold, profit = profit,
         title = ("|cffcc99ff%s|r  %d goods from %d vendors for %s  -  profit %s  -  %d of your %d free bag slots"):format(
           (S.npcWorld == 1 and "WORLD TOUR" or "NPC RUN") .. (next(npcArm) and ", MORE" or ""), #set, nv, Money(gold), Money(profit), slots, math.max(0, ns.FreeSlots() - taken)),
-        sub = table.concat(parts, ", "),
+        sub = table.concat(parts, ", ") .. (unsure and "  -  |cffff9933?|r = vendor and price from the Classic list, not yet seen on Forever" or ""),
         button = "Accept" }
     end
   end
@@ -2562,21 +2563,47 @@ local spotMemo = {}                -- NPC id -> where it stands in the world
 -- the city NPC runs stay in: your faction's capital, where the auction house is
 function ns.HomeMap() return ns.faction == "Alliance" and 1453 or 1454 end
 
+-- Two vendor lists are read as one:
+--   * Crafter's Journal's (the addon itself when loaded, else the copy in VendorData.lua): about
+--     a hundred profession materials, checked on Forever;
+--   * VendorList.lua: every vendor good of MetaForge's database, which for vendors is the
+--     Classic one (vmangos). Wide, but not checked on Forever.
+-- The first wins wherever it has something to say. A good whose price comes only from the
+-- second is "unconfirmed": it is offered (marked with a ?), and what you see when you open
+-- the vendor replaces it - or strikes it off, or drops it from the run if it costs more there.
+local dbMerged, dbBase
 local function VendorDB()
   local D = type(CraftersJournal) == "table" and CraftersJournal.Data
-  if type(D) == "table" and type(D.MatVendors) == "table" and type(D.NPCs) == "table" then return D end
-  return ns.VendorData
+  if not (type(D) == "table" and type(D.MatVendors) == "table" and type(D.NPCs) == "table") then D = ns.VendorData end
+  local L = ns.VendorList
+  if not (type(D) == "table" and type(L) == "table" and type(L.MatVendors) == "table") then return D end
+  if dbMerged and dbBase == D then return dbMerged end
+  local m = { NPCs = {}, MatVendors = {}, VendorPrices = {}, Unconfirmed = {}, Bundles = type(L.Bundles) == "table" and L.Bundles or {} }
+  local DP = type(D.VendorPrices) == "table" and D.VendorPrices or {}
+  for k, v in pairs(L.NPCs) do m.NPCs[k] = v end
+  for k, v in pairs(D.NPCs) do m.NPCs[k] = v end
+  for id, sellers in pairs(L.MatVendors) do
+    m.MatVendors[id], m.VendorPrices[id], m.Unconfirmed[id] = sellers, L.VendorPrices[id], true
+  end
+  for id, sellers in pairs(D.MatVendors) do
+    m.MatVendors[id] = sellers                    -- (who sells it: the Forever list)
+    if DP[id] then m.VendorPrices[id], m.Unconfirmed[id] = DP[id], nil end
+  end
+  dbMerged, dbBase = m, D
+  return m
 end
 
 -- What a vendor charges for this good, each, if one sells it without limit (nil if none does).
 -- Either you have seen one do so, or the vendor list names one (anywhere, not just in your
 -- capital; its list price less your discount). Limited-supply goods don't count.
 function ns.VendorSold(id)
+  -- (an unconfirmed good doesn't count: a Classic vendor price must not block a buy on Forever)
   local v = V and V[id]
-  if v then return not v.limited and v.p or nil end
+  if v then return not v.limited and not v.unconf and v.p or nil end
   if ns.NOT_VENDOR[id] then return nil end
   local D = VendorDB()
   if not (type(D) == "table" and type(D.MatVendors) == "table" and D.MatVendors[id]) then return nil end
+  if D.Unconfirmed and D.Unconfirmed[id] then return nil end
   local base = type(D.VendorPrices) == "table" and D.VendorPrices[id]
   return type(base) == "number" and base > 0 and base * (1 - S.npcDiscount / 100) or nil
 end
@@ -2692,6 +2719,17 @@ local function BuildRoute(arm)
         end
       end
     end
+    -- and every vendor you (or the shipped data) saw selling it without limit, at the price the
+    -- run was planned on or within 2% of it
+    local seen = v and ns.Sellers(id)
+    if seen then
+      for npcID, s in pairs(seen) do
+        if type(s) == "table" and not s.limited and s.map and s.x and s.y and (world or s.map == ns.HomeMap())
+          and (s.p or math.huge) <= v.p * 1.02 then
+          cand(s.npc, npcID, s.zone, s.map, s.x, s.y, id)
+        end
+      end
+    end
   end
   -- fewest stops: keep taking the vendor that covers the most goods still without one
   local left, nleft, stops = {}, #goods, {}
@@ -2728,7 +2766,8 @@ local function BuildRoute(arm)
       if left[id] then
         left[id], nleft = nil, nleft - 1
         local a = arm[id]
-        stop.goods[#stop.goods + 1] = { id = id, name = ItemName(id) or a.name or "?", units = a.plan.units, cost = a.plan.cost }
+        stop.goods[#stop.goods + 1] = { id = id, units = a.plan.units, cost = a.plan.cost,
+          name = (ItemName(id) or a.name or "?") .. (V and V[id] and V[id].unconf and " |cffff9933?|r" or "") }
         stop.profit = stop.profit + (a.plan.profit or 0)
       end
     end
@@ -2984,10 +3023,9 @@ end
 -- marked as taken from there: opening the vendor yourself replaces it with what you are shown.
 ns.NOT_VENDOR = { [4371] = true }      -- Bronze Tube
 local function SeedVendors(faction)
-  local D = type(CraftersJournal) == "table" and CraftersJournal.Data
-  if not (type(D) == "table" and type(D.MatVendors) == "table" and type(D.NPCs) == "table"
-    and type(D.VendorPrices) == "table") then D = ns.VendorData end   -- not loaded: the copy shipped here
-  if not (V and type(D) == "table") then return 0 end
+  local D = VendorDB()
+  if not (V and type(D) == "table" and type(D.MatVendors) == "table" and type(D.NPCs) == "table"
+    and type(D.VendorPrices) == "table") then return 0 end
   local side = faction == "Alliance" and "A" or "H"
   local capital = side == "H" and 1454 or 1453
   local n = 0
@@ -3017,8 +3055,11 @@ local function SeedVendors(faction)
       if best then
         local info = C_Map and C_Map.GetMapInfo and best[3] and C_Map.GetMapInfo(best[3])
         -- (the discount is your standing in your capital: elsewhere the list price is assumed)
-        V[id] = { p = rank == 2 and base * (1 - S.npcDiscount / 100) or base, stack = 1, npc = best[1], zone = (info and info.name) or "?",
-          map = best[3], x = best[4], y = best[5], name = ItemName(id), at = time(), seed = true, npcId = bestID }
+        -- (stack: how many one purchase gives, for the goods sold several at a time)
+        V[id] = { p = rank == 2 and base * (1 - S.npcDiscount / 100) or base, stack = D.Bundles and D.Bundles[id] or 1,
+          npc = best[1], zone = (info and info.name) or "?",
+          map = best[3], x = best[4], y = best[5], name = ItemName(id), at = time(), seed = true, npcId = bestID,
+          unconf = D.Unconfirmed and D.Unconfirmed[id] or nil }
         n = n + 1
       elseif old then
         V[id] = nil                               -- an earlier pick outside the capital
@@ -3029,9 +3070,18 @@ local function SeedVendors(faction)
 end
 ns.SeedVendors = SeedVendors
 
--- Every vendor you open is remembered: what it sells without limit, at what price (the price
--- you are shown, discount included), and where it stands. The cheapest vendor for a good wins.
+-- Every vendor you open is remembered: what it sells, at what price (the price you are shown,
+-- discount included), whether its stock is limited, and where it stands.
+--   * V[id] is the vendor a run is planned from: one with unlimited stock before a limited one,
+--     then the cheapest;
+--   * db.sellers[faction][id][npc id] keeps every vendor seen selling the good, so the route can
+--     go to whichever of them is on the way (at the same price). A vendor that no longer has
+--     the good when you open it again is taken off.
 local saidBuyHere, herePrice = {}, {}
+function ns.Sellers(id)
+  local all = db and db.sellers and ns.faction and db.sellers[ns.faction]
+  return all and all[id]
+end
 local function LearnVendor(final)
   if not (V and GetMerchantNumItems and GetMerchantItemID) then return end
   local npc = (UnitName and UnitName("npc")) or "a vendor"
@@ -3044,7 +3094,7 @@ local function LearnVendor(final)
   end
   local npcGuid = UnitGUID and UnitGUID("npc")
   local npcHere = npcGuid and tonumber((select(6, strsplit("-", npcGuid))))
-  local here = {}
+  local here, repriced = {}, false
   for i = 1, GetMerchantNumItems() do
     local id = GetMerchantItemID(i)
     local price, stack, avail, extended, name
@@ -3055,10 +3105,32 @@ local function LearnVendor(final)
       local each = price / math.max(1, stack or 1)
       herePrice[id] = each
       local old = V[id]
-      if not old or old.seed or old.npc == npc or each <= old.p then
-        V[id] = { p = each, stack = stack or 1, limited = (avail and avail >= 0) or nil, npc = npc, zone = zone,
-          perBuy = GetMerchantItemMaxStack and GetMerchantItemMaxStack(i) or nil,
+      local lim = (avail and avail >= 0) or nil
+      local perBuy = GetMerchantItemMaxStack and GetMerchantItemMaxStack(i) or nil
+      -- A run planned on a list price, and the vendor asks more: the plan is re-costed, or the
+      -- good dropped if what it should sell for no longer leaves the margin.
+      local a = npcArm[id]
+      if a and a.plan and old and old.seed and each > old.p * 1.02 then
+        if lim or (a.plan.target or 0) * (1 - S.cut / 100) < each * (1 + S.npcMargin / 100) then
+          npcArm[id], repriced = nil, true
+          Print(("|cffff6060%s costs %s here|r%s, not the %s the vendor list said: no longer worth it, dropped from your run."):format(
+            name or ItemName(id) or "That good", Money(each), lim and " and is in limited stock" or "", Money(old.p)))
+        else
+          a.plan.cost, repriced = a.plan.units * each, true
+          a.plan.profit = math.max(0, (a.plan.profit or 0) - a.plan.units * (each - old.p))
+        end
+      end
+      if not old or old.seed or old.npc == npc or (old.limited and not lim) or (each <= old.p and (old.limited or not lim)) then
+        V[id] = { p = each, stack = stack or 1, limited = lim, npc = npc, zone = zone, perBuy = perBuy,
           map = map, x = x, y = y, name = name or ItemName(id), at = time(), npcId = npcHere }
+      end
+      if npcHere and ns.faction then
+        db.sellers = db.sellers or {}
+        local all = db.sellers[ns.faction]
+        if not all then all = {}; db.sellers[ns.faction] = all end
+        all[id] = all[id] or {}
+        all[id][npcHere] = { p = each, stack = stack or 1, limited = lim, npc = npc, zone = zone, perBuy = perBuy,
+          map = map, x = x, y = y, at = time() }
       end
       here[id] = true
     end
@@ -3071,6 +3143,12 @@ local function LearnVendor(final)
   local hereId = guid and tonumber((select(6, strsplit("-", guid))))
   local unfiltered = not GetMerchantFilter or not LE_LOOT_FILTER_ALL or GetMerchantFilter() == LE_LOOT_FILTER_ALL
   if hereId and unfiltered and GetMerchantNumItems() > 0 then
+    local all = db.sellers and ns.faction and db.sellers[ns.faction]
+    if all then
+      for id, by in pairs(all) do
+        if by[hereId] and not here[id] then by[hereId] = nil end
+      end
+    end
     local gone
     for id, v in pairs(V) do
       if v.seed and v.npcId == hereId and not here[id] then
@@ -3091,6 +3169,10 @@ local function LearnVendor(final)
       routeCache = nil
       Refresh()
     end
+  end
+  if repriced then
+    routeCache = nil
+    Refresh()
   end
   -- standing at a vendor you asked a route to: say what to buy
   for id, a in pairs(npcArm) do
@@ -3978,6 +4060,23 @@ function ns.ImportSeed(faction)
       shops = shops + 1
     end
   end
+  -- every vendor the other player saw selling a good: added where you haven't seen that
+  -- vendor sell it yourself
+  if type(seed.sellers) == "table" then
+    db.sellers = db.sellers or {}
+    db.sellers[faction] = db.sellers[faction] or {}
+    local all = db.sellers[faction]
+    for id, by in pairs(seed.sellers) do
+      all[id] = all[id] or {}
+      for npcID, s in pairs(by) do
+        local mine = all[id][npcID]
+        if not mine or mine.shared then
+          s.at, s.shared = time(), true
+          all[id][npcID] = s
+        end
+      end
+    end
+  end
   wipe(bands)
   wipe(dists)
   if goods > 0 or shops > 0 then
@@ -4293,6 +4392,19 @@ local function OnEvent(event, ...)
     db.vendors = db.vendors or {}
     db.vendors[faction] = db.vendors[faction] or {}
     V = db.vendors[faction]
+    -- (vendors recorded before every seller of a good was kept: the one on record goes in)
+    db.sellers = db.sellers or {}
+    db.sellers[faction] = db.sellers[faction] or {}
+    for id, v in pairs(V) do
+      if type(v) == "table" and not v.seed and v.npcId and v.p then
+        local by = db.sellers[faction][id] or {}
+        db.sellers[faction][id] = by
+        if not by[v.npcId] then
+          by[v.npcId] = { p = v.p, stack = v.stack or 1, limited = v.limited, npc = v.npc, zone = v.zone, perBuy = v.perBuy,
+            map = v.map, x = v.x, y = v.y, at = v.at, shared = v.shared }
+        end
+      end
+    end
     Guard("shipped market data", ns.ImportSeed, faction)
     local okSeed, seeded = pcall(SeedVendors, faction)
     stats.seeded = okSeed and seeded or 0

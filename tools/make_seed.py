@@ -176,6 +176,7 @@ def main():
     db = parse(open(src, encoding='utf-8', errors='surrogateescape').read())
     hist = (db.get('hist') or {}).get(faction) or {}
     vendors = (db.get('vendors') or {}).get(faction) or {}
+    sellers = (db.get('sellers') or {}).get(faction) or {}
     saved = int(os.path.getmtime(src))
 
     base = min((min(h['t'].values()) for h in hist.values() if h.get('t')), default=saved)
@@ -185,8 +186,8 @@ def main():
            '-- Prices are those of one server and one faction, at the time below: they are only',
            '-- loaded for that faction, and only readings from the last 7 days count.',
            '-- hist[item] = "bucket:lowest:highest:listed:sold;..."  (bucket = 10 minutes after base)',
-           'ns.Seed = { at = %d, faction = %s, base = %d, hist = {}, vendors = {} }' % (saved, lua_str(faction), base),
-           'local H, V = ns.Seed.hist, ns.Seed.vendors', '']
+           'ns.Seed = { at = %d, faction = %s, base = %d, hist = {}, vendors = {}, sellers = {} }' % (saved, lua_str(faction), base),
+           'local H, V, X = ns.Seed.hist, ns.Seed.vendors, ns.Seed.sellers', '']
     goods = rows = 0
     for gid in sorted(k for k in hist if isinstance(k, int)):
         h = hist[gid]
@@ -219,10 +220,35 @@ def main():
             fields.append('name = ' + lua_str(v['name']))
         out.append('V[%d] = { %s }' % (gid, ', '.join(fields)))
         nv += 1
+    # every vendor seen selling a good (the player's own sightings only), by NPC id
+    out.append('')
+    ns_ = 0
+    for gid in sorted(k for k in sellers if isinstance(k, int)):
+        ents = []
+        by = sellers[gid] if isinstance(sellers[gid], dict) else {}
+        for npc in sorted(k for k in by if isinstance(k, int)):
+            s = by[npc]
+            if not isinstance(s, dict) or s.get('shared') or not s.get('p') or not s.get('npc'):
+                continue
+            fields = ['p = %s' % repr(float(s['p'])), 'stack = %d' % (s.get('stack') or 1), 'npc = ' + lua_str(s['npc']),
+                      'zone = ' + lua_str(s.get('zone') or '?')]
+            for k in ('map', 'perBuy'):
+                if s.get(k):
+                    fields.append('%s = %d' % (k, s[k]))
+            for k in ('x', 'y'):
+                if s.get(k):
+                    fields.append('%s = %.4f' % (k, s[k]))
+            if s.get('limited'):
+                fields.append('limited = true')
+            ents.append('[%d] = { %s }' % (npc, ', '.join(fields)))
+        if ents:
+            out.append('X[%d] = { %s }' % (gid, ', '.join(ents)))
+            ns_ += len(ents)
     dst = os.path.join(ROOT, 'SeedData.lua')
     with open(dst, 'w', encoding='utf-8', errors='surrogateescape', newline='\n') as f:
         f.write('\n'.join(out) + '\n')
-    print('%s: %d goods, %d readings, %d vendor goods, %.0f KB' % (dst, goods, rows, nv, os.path.getsize(dst) / 1024))
+    print('%s: %d goods, %d readings, %d vendor goods, %d vendor sightings, %.0f KB'
+          % (dst, goods, rows, nv, ns_, os.path.getsize(dst) / 1024))
     write_users(db, saved)
 
 

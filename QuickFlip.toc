@@ -5,6 +5,7 @@
 ## SavedVariables: QuickFlipDB
 
 VendorData.lua
+VendorList.lua
 SeedData.lua
 users\El.lua
 users\Exxil.lua
