@@ -384,6 +384,22 @@ local function Band(id, now)
       sold = sold + h.s[i]
     end
   end
+  -- Back after a night away, the last windowHours hold only the readings made since you logged
+  -- in: too few for a range, so for the first hour no good had one and nothing was offered.
+  -- The range is then taken from the last 24 hours (c.wide), until the recent readings are
+  -- enough again.
+  if (cnt < S.minBuckets or (last - first) < S.minSpanHours * 3600) and S.windowHours < 24 then
+    from = now - 24 * 3600
+    v, first, last, cnt = {}, nil, nil, 0
+    for i = 1, n do
+      local t = h.t[i]
+      if t >= from then
+        first, last, cnt = first or t, t, cnt + 1
+        v[#v + 1], v[#v + 2] = h.lo[i], h.hi[i]
+      end
+    end
+    c.wide = true
+  end
   c.buckets = cnt
   -- Units leaving the listings per day, measured over 3 days of readings, not the last few
   -- minutes: two readings scaled up to a day turned one cancelled lot into "6,000 sold a day".
